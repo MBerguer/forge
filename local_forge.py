@@ -300,8 +300,8 @@ def run_plan(root: pathlib.Path, api_url: str, model: str, idea_text: str):
         '    - "description": exact self-contained instructions (max 1-2 files owned per task)\n'
         '    - "depends_on": list of prior task IDs\n'
         '    - "files_owned": list of relative file paths this task creates/edits\n'
-        '    - "verify_cmd": a fast, deterministic shell command returning exit 0 ONLY if this task works '
-        '(e.g. "node --check src/store.js && node --test tests/store.test.js"). Never use commands that hang/listen forever.\n'
+        '    - "verify_cmd": a fast, deterministic shell command executed directly in the project root returning exit 0 ONLY if this task works '
+        '(e.g. "node --check src/store.js && node --test tests/store.test.js"). NEVER use `cd /tmp && cp ...` or commands that hang/listen forever.\n'
         "CRITICAL RULES:\n"
         "- Prefer zero external dependencies or standard toolchains already installed.\n"
         "- Servers MUST export createServer() and only call listen() when executed directly (require.main === module).\n"
@@ -364,8 +364,10 @@ def split_task_recursively(root: pathlib.Path, api_url: str, model: str, task: d
     print(f"[forge:split] Subdividing {task['id']} (depth {task['depth']} -> {task['depth']+1})...", flush=True)
     msg, _, usage, dt = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}], max_tokens=4096)
     raw_children = extract_json_block(msg.get("content") or "")
-    if isinstance(raw_children, dict) and "tasks" in raw_children:
-        raw_children = raw_children["tasks"]
+    if isinstance(raw_children, dict):
+        raw_children = next((v for v in raw_children.values() if isinstance(v, list)), [])
+    if not isinstance(raw_children, list):
+        raw_children = []
 
     children = []
     prev_id = None
