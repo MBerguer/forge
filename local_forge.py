@@ -15,6 +15,7 @@ Zero external dependencies (Python 3.11+ stdlib only).
 
 import argparse
 import datetime
+import fcntl
 import json
 import os
 import pathlib
@@ -304,6 +305,7 @@ def run_plan(root: pathlib.Path, api_url: str, model: str, idea_text: str):
         '(e.g. "node --check src/store.js && node --test tests/store.test.js"). NEVER use `cd /tmp && cp ...` or commands that hang/listen forever.\n'
         "CRITICAL RULES:\n"
         "- Prefer zero external dependencies or standard toolchains already installed.\n"
+        "- NEVER mix TypeScript (.ts) files with plain `node -e \"require(...)\"`! Use pure Node.js CommonJS (.js) unless `tsx` is installed and used in every verify_cmd.\n"
         "- Servers MUST export createServer() and only call listen() when executed directly (require.main === module).\n"
         "- Keep each task small enough for a focused local coding worker with a fresh 4K-token context."
     )
@@ -519,75 +521,113 @@ def expand_next_milestone(root: pathlib.Path, api_url: str, model: str, mileston
 # =========================
 # MAIN RUN LOOP
 # =========================
-def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_model: str, max_hours: float, max_depth: int, continuous: bool):
+def acquire_lock(root: pathlib.Path):
+    """Acquire an exclusive non-blocking lockfile so two forge processes never race on tasks.json."""
+    lock_path = forge_dir(root) / "forge.lock"
+    f = lock_path.open("w", encoding="utf-8")
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.close()
+        raise SystemExit(f"[forge] Another local-forge instance is already running on {root}. Exiting.")
+    f.write(f"{os.getpid()}\n")
+    f.flush()
+    return f
+
+
+def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_model: str, max_hours: float, max_depth: int, continuous: bool, unblock: bool = False):
     ensure_git(root)
-    deadline = time.time() + max_hours * 3600.0
-    t_start = time.time()
-
-    while time.time() < deadline:
+    lock_handle = acquire_lock(root)
+    try:
+        # Crash recovery: reset any stale in_progress nodes (and optionally blocked nodes)
         state = load_tasks(root)
-        tasks = state["tasks"]
-        task = next_ready_task(tasks)
-
-        if task is None:
-            pending_left = [t for t in tasks if t["status"] == "pending"]
-            if pending_left:
-                print(f"[forge] {len(pending_left)} tasks blocked by failed dependencies. Stopping.", flush=True)
-                break
-            if continuous and time.time() + 180 < deadline:
-                next_m = state.get("milestone", 1) + 1
-                more = expand_next_milestone(root, api_url, architect_model, next_m)
-                if more:
-                    state["milestone"] = next_m
-                    state["tasks"].extend(more)
-                    save_tasks(root, state)
-                    continue
-            print("[forge] All DAG tasks completed!", flush=True)
-            break
-
-        print(f"\n[forge] >>> Starting {task['id']} (depth={task['depth']}): {task['title']}", flush=True)
-        task["status"] = "in_progress"
-        save_tasks(root, state)
-
-        passed = False
-        last_err = ""
-        while task["attempts"] < task.get("max_attempts", 2) and time.time() < deadline:
-            task["attempts"] += 1
+        recovered = []
+        for t in state.get("tasks", []):
+            if t.get("status") == "in_progress":
+                t["status"] = "pending"
+                recovered.append(t["id"])
+            elif unblock and t.get("status") == "blocked":
+                t["status"] = "pending"
+                t["attempts"] = 0
+                t.pop("last_error", None)
+                recovered.append(f"{t['id']}(unblocked)")
+        if recovered:
             save_tasks(root, state)
-            passed, last_err = execute_worker_node(root, api_url, worker_model, task, prior_error=last_err)
-            if passed:
-                break
-            print(f"[forge] {task['id']} attempt {task['attempts']} failed verification.", flush=True)
+            append_progress(root, f"Startup recovery reset nodes to pending: {', '.join(recovered)}")
+            print(f"[forge] Recovered nodes to pending: {', '.join(recovered)}", flush=True)
 
-        if passed:
-            task["status"] = "done"
-            save_tasks(root, state)
-            committed = git_commit_all(root, f"forge({task['id']}): {task['title']}")
-            log_event(root, "task_done", {"id": task["id"], "attempts": task["attempts"], "committed": committed})
-            append_progress(root, f"PASS `{task['id']}` ({task['title']}) in {task['attempts']} attempt(s).")
-        else:
-            git_rollback_working_tree(root)
-            if task["depth"] < max_depth:
-                try:
-                    children = split_task_recursively(root, api_url, architect_model, task, last_err)
-                    if children:
-                        task["status"] = "split"
-                        idx = tasks.index(task)
-                        tasks[idx + 1 : idx + 1] = children
-                        rewire_dependencies(tasks, task["id"], children[-1]["id"])
+        deadline = time.time() + max_hours * 3600.0
+        t_start = time.time()
+
+        while time.time() < deadline:
+            state = load_tasks(root)
+            tasks = state["tasks"]
+            task = next_ready_task(tasks)
+
+            if task is None:
+                pending_left = [t for t in tasks if t["status"] == "pending"]
+                if pending_left:
+                    print(f"[forge] {len(pending_left)} tasks blocked by failed dependencies. Stopping.", flush=True)
+                    break
+                if continuous and time.time() + 180 < deadline:
+                    next_m = state.get("milestone", 1) + 1
+                    more = expand_next_milestone(root, api_url, architect_model, next_m)
+                    if more:
+                        state["milestone"] = next_m
+                        state["tasks"].extend(more)
                         save_tasks(root, state)
                         continue
-                except Exception as e:
-                    print(f"[forge] Split failed for {task['id']}: {e}", flush=True)
-            task["status"] = "blocked"
-            task["last_error"] = last_err[:1500]
-            save_tasks(root, state)
-            log_event(root, "task_blocked", {"id": task["id"], "depth": task["depth"]})
-            append_progress(root, f"BLOCKED `{task['id']}` at depth {task['depth']}.")
+                print("[forge] All DAG tasks completed!", flush=True)
+                break
 
-    elapsed_m = round((time.time() - t_start) / 60.0, 2)
-    print(f"\n[forge] Run finished in {elapsed_m} min.", flush=True)
-    print_status(root)
+            print(f"\n[forge] >>> Starting {task['id']} (depth={task['depth']}): {task['title']}", flush=True)
+            task["status"] = "in_progress"
+            save_tasks(root, state)
+
+            passed = False
+            last_err = ""
+            while task["attempts"] < task.get("max_attempts", 2) and time.time() < deadline:
+                task["attempts"] += 1
+                save_tasks(root, state)
+                passed, last_err = execute_worker_node(root, api_url, worker_model, task, prior_error=last_err)
+                if passed:
+                    break
+                print(f"[forge] {task['id']} attempt {task['attempts']} failed verification.", flush=True)
+
+            if passed:
+                task["status"] = "done"
+                save_tasks(root, state)
+                committed = git_commit_all(root, f"forge({task['id']}): {task['title']}")
+                log_event(root, "task_done", {"id": task["id"], "attempts": task["attempts"], "committed": committed})
+                append_progress(root, f"PASS `{task['id']}` ({task['title']}) in {task['attempts']} attempt(s).")
+            else:
+                git_rollback_working_tree(root)
+                if task["depth"] < max_depth:
+                    try:
+                        children = split_task_recursively(root, api_url, architect_model, task, last_err)
+                        if children:
+                            task["status"] = "split"
+                            idx = tasks.index(task)
+                            tasks[idx + 1 : idx + 1] = children
+                            rewire_dependencies(tasks, task["id"], children[-1]["id"])
+                            save_tasks(root, state)
+                            continue
+                    except Exception as e:
+                        print(f"[forge] Split failed for {task['id']}: {e}", flush=True)
+                task["status"] = "blocked"
+                task["last_error"] = last_err[:1500]
+                save_tasks(root, state)
+                log_event(root, "task_blocked", {"id": task["id"], "depth": task["depth"]})
+                append_progress(root, f"BLOCKED `{task['id']}` at depth {task['depth']}.")
+
+        elapsed_m = round((time.time() - t_start) / 60.0, 2)
+        print(f"\n[forge] Run finished in {elapsed_m} min.", flush=True)
+        print_status(root)
+    finally:
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_handle.close()
 
 
 def print_status(root: pathlib.Path):
@@ -623,6 +663,7 @@ def main():
     p_run.add_argument("--max-depth", type=int, default=3, help="Max recursive split depth (default: 3)")
     p_run.add_argument("--continuous", action="store_true", help="Keep expanding milestones until time budget expires or COMPLETE")
     p_run.add_argument("--prevent-sleep", action="store_true", help="Re-exec under macOS caffeinate -i to prevent sleep")
+    p_run.add_argument("--unblock", action="store_true", help="Reset blocked nodes back to pending on startup")
 
     p_st = sub.add_parser("status", help="Show DAG status and progress")
     p_st.add_argument("--dir", default=".")
@@ -639,7 +680,7 @@ def main():
         if args.prevent_sleep and shutil.which("caffeinate") and not os.environ.get("FORGE_CAFFEINATED"):
             env = {**os.environ, "FORGE_CAFFEINATED": "1"}
             os.execvpe("caffeinate", ["caffeinate", "-i", sys.executable, *sys.argv], env)
-        run_loop(root, args.api_url, args.architect_model, args.worker_model, args.hours, args.max_depth, args.continuous)
+        run_loop(root, args.api_url, args.architect_model, args.worker_model, args.hours, args.max_depth, args.continuous, unblock=args.unblock)
     elif args.cmd == "status":
         print_status(root)
 
