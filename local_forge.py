@@ -424,6 +424,18 @@ def model_sampling_defaults(model: str) -> dict:
     return {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0}
 
 
+def llm_headers(api_url: str) -> dict:
+    """FORGE_API_KEY applies to every endpoint; FORGE_ARCHITECT_API_KEY only to FORGE_ARCHITECT_API_URL."""
+    headers = {"Content-Type": "application/json"}
+    key = os.environ.get("FORGE_API_KEY", "")
+    arch_url = os.environ.get("FORGE_ARCHITECT_API_URL", "")
+    if arch_url and api_url.rstrip("/") == arch_url.rstrip("/"):
+        key = os.environ.get("FORGE_ARCHITECT_API_KEY", key)
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    return headers
+
+
 def call_llm(api_url: str, model: str, messages: list, tools: list | None = None, max_tokens: int = 8192, retries: int = 3):
     payload = {
         "model": model,
@@ -442,7 +454,7 @@ def call_llm(api_url: str, model: str, messages: list, tools: list | None = None
             req = urllib.request.Request(
                 f"{api_url.rstrip('/')}/chat/completions",
                 data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=llm_headers(api_url),
                 method="POST",
             )
             t0 = time.perf_counter()
@@ -502,6 +514,45 @@ def is_weak_verify(vc: str) -> bool:
     """True when every step of the command only checks that files or text exist."""
     steps = [s.strip() for s in re.split(r"&&|\|\||;|\|", vc) if s.strip()]
     return bool(steps) and all(s.split()[0] in WEAK_CHECK_HEADS for s in steps)
+
+
+# Ordered: the first matching class wins. Each class maps to a remedy in run_loop.
+FAILURE_CLASSES = [
+    ("fake_pass", re.compile(r"did not really run")),
+    ("timeout", re.compile(r"TIMEOUT: command exceeded")),
+    ("gate", re.compile(r"PROJECT GATE FAILED")),
+    ("missing_dependency", re.compile(
+        r"Cannot find module '[^./][^']*'|ModuleNotFoundError: No module named|can't find crate|unresolved import `[a-z_]+`|"
+        r"no required module provides package|cannot find package|command not found", re.I)),
+    ("interface_mismatch", re.compile(
+        r"is not a function|is not a constructor|has no attribute|is not exported|does not provide an export|"
+        r"no method named|cannot find (function|value|struct|type)|undefined: \w|undefined method|has no exported member|"
+        r"Property '\w+' does not exist", re.I)),
+    ("verify_broken", BROKEN_VERIFY_PATTERNS),
+]
+FAILURE_HINTS = {
+    "fake_pass": "The verify exited 0 but skipped its checks. The verify must be repaired to really run.",
+    "timeout": "The verify hung, usually a server that never exits. The verify must start, check, and stop on its own.",
+    "gate": "The task passed its own check but broke the project-wide check. Fix the regression shown, keep the task's behavior.",
+    "missing_dependency": "A package, module, or tool is missing. Splitting does not help: add it to the manifest owned by this task, or use the standard library.",
+    "interface_mismatch": "The code calls a name or shape that does not exist. Use the exact exports shown in the dependency code and CONTRACT.",
+    "verify_broken": "The verify command itself is broken (syntax or bad path).",
+    "logic": "The code runs but gives the wrong result. Split into smaller steps that isolate the wrong behavior.",
+}
+VERIFY_FAULTS = {"fake_pass", "timeout", "verify_broken"}   # remedy: repair the verify_cmd
+NO_SPLIT = {"missing_dependency", "interface_mismatch", "gate"}  # remedy: rewrite, skip the split
+
+
+def diagnose_failure(err: str) -> str:
+    for name, rx in FAILURE_CLASSES:
+        if rx.search(err or ""):
+            return name
+    return "logic"
+
+
+def with_diagnosis(err: str) -> str:
+    kind = diagnose_failure(err)
+    return f"DIAGNOSIS: {kind}. {FAILURE_HINTS[kind]}\n\n{err}"
 
 
 def validate_plan_tasks(tasks: list[dict], stack_id: str = "generic") -> list[str]:
@@ -904,6 +955,40 @@ def expand_next_milestone(root: pathlib.Path, api_url: str, model: str, mileston
     return new_tasks
 
 
+def plan_fix_tasks(root: pathlib.Path, api_url: str, model: str, stack: dict, acceptance_out: str, round_num: int) -> list[dict]:
+    """Acceptance failed: the Architect turns the failure into 1 to 3 small fix tasks with real tests."""
+    contract = (forge_dir(root) / "CONTRACT.md").read_text(encoding="utf-8")
+    files = "\n".join(list_project_files(root))
+    sys_prompt = (
+        "You are the Architect. The finished project failed its acceptance check. Plan the smallest fix.\n"
+        "Output ONLY a JSON array of 1 to 3 task objects, each with "
+        '"id", "title", "description", "depends_on", "files_owned", "verify_cmd".\n'
+        f'Use IDs "F{round_num}-T1", "F{round_num}-T2". Each task depends on the previous one.\n'
+        f"Stack rules ({stack['id']}): {stack['rules']}\nTests: {TEST_RULE}"
+    )
+    user_prompt = (
+        f"Shared Contract:\n{contract[:3000]}\n\nProject files:\n{files[:2500]}\n\n"
+        f"Acceptance output:\n{with_diagnosis(acceptance_out)[:3000]}\n\nReturn ONLY the JSON array."
+    )
+    msg, _, _, dt = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}], max_tokens=4096)
+    raw = extract_json_block(msg.get("content") or "")
+    if isinstance(raw, dict):
+        raw = next((v for v in raw.values() if isinstance(v, list)), [])
+    fixes, prev = [], None
+    for i, r in enumerate((raw or [])[:3], start=1):
+        tid = f"F{round_num}-T{i}"
+        fixes.append({
+            "id": tid, "title": r.get("title", f"Fix {i}"), "description": r.get("description", ""),
+            "depends_on": [prev] if prev else [], "files_owned": r.get("files_owned") or [],
+            "verify_cmd": r.get("verify_cmd") or "true", "depth": 0, "status": "pending",
+            "attempts": 0, "max_attempts": 3,
+        })
+        prev = tid
+    log_event(root, "fix_planned", {"round": round_num, "count": len(fixes), "dt_s": dt})
+    append_progress(root, f"Acceptance fix round {round_num}: {len(fixes)} task(s) planned.")
+    return fixes
+
+
 # =========================
 # MAIN RUN LOOP
 # =========================
@@ -921,9 +1006,11 @@ def acquire_lock(root: pathlib.Path):
     return f
 
 
-def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_model: str, max_hours: float, max_depth: int, continuous: bool, unblock: bool = False, stack_override: str | None = None):
+def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_model: str, max_hours: float, max_depth: int, continuous: bool, unblock: bool = False, stack_override: str | None = None,
+             architect_api_url: str | None = None, max_fix_rounds: int = 2):
     ensure_git(root)
     stack = resolve_stack(root, override=stack_override)
+    arch_url = architect_api_url or api_url
     lock_handle = acquire_lock(root)
     try:
         # Crash recovery: reset any stale in_progress nodes (and optionally blocked nodes)
@@ -965,21 +1052,46 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                     break
                 if continuous and time.time() + 180 < deadline:
                     next_m = state.get("milestone", 1) + 1
-                    more = expand_next_milestone(root, api_url, architect_model, next_m)
+                    more = expand_next_milestone(root, arch_url, architect_model, next_m)
                     if more:
                         state["milestone"] = next_m
                         state["tasks"].extend(more)
                         save_tasks(root, state)
                         continue
-                print("[forge] All DAG tasks completed!", flush=True)
-                break
+                if any(t["status"] == "blocked" for t in tasks):
+                    print("[forge] DAG finished with blocked tasks. Skipping acceptance.", flush=True)
+                    break
+                acc_ok, acc_out = run_gate(root, stack, include_smoke=True)
+                fix_round = state.get("fix_round", 0)
+                log_event(root, "acceptance", {"ok": acc_ok, "stack": stack["id"], "round": fix_round})
+                append_progress(root, f"ACCEPTANCE {'PASS' if acc_ok else 'FAIL'} ({stack['id']}, round {fix_round})"
+                                + ("" if acc_ok else f": {acc_out[:300]}"))
+                print(f"[forge] Acceptance ({stack['id']}, round {fix_round}): {'PASS' if acc_ok else 'FAIL'}", flush=True)
+                if acc_ok:
+                    print("[forge] All DAG tasks completed and accepted!", flush=True)
+                    break
+                print(acc_out, flush=True)
+                if fix_round >= max_fix_rounds or time.time() + 300 > deadline:
+                    print("[forge] Acceptance failed and no fix rounds are left.", flush=True)
+                    break
+                try:
+                    fixes = plan_fix_tasks(root, arch_url, architect_model, stack, acc_out, fix_round + 1)
+                except Exception as e:
+                    print(f"[forge] fix planning failed: {e}", flush=True)
+                    break
+                if not fixes:
+                    break
+                state["fix_round"] = fix_round + 1
+                state["tasks"].extend(fixes)
+                save_tasks(root, state)
+                continue
 
             print(f"\n[forge] >>> Starting {task['id']} (depth={task['depth']}): {task['title']}", flush=True)
             # Pre-flight: a verify_cmd that fails the static checks gets repaired before any worker turn is spent.
             issues = validate_plan_tasks([task], stack["id"])
             if issues and not task.get("verify_repaired"):
                 try:
-                    task["verify_cmd"] = repair_verify(root, api_url, architect_model, task, "; ".join(issues))
+                    task["verify_cmd"] = repair_verify(root, arch_url, architect_model, task, "; ".join(issues))
                     task["verify_repaired"] = True
                     log_event(root, "verify_repaired", {"id": task["id"], "reason": "preflight"})
                     append_progress(root, f"Pre-flight repaired verify_cmd of `{task['id']}`: {'; '.join(issues)[:200]}")
@@ -1004,11 +1116,14 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                         print(f"[forge] {task['id']} passed its verify but the project gate failed.", flush=True)
                 if passed:
                     break
-                print(f"[forge] {task['id']} attempt {task['attempts']} failed verification.", flush=True)
+                kind = diagnose_failure(last_err)
+                task["last_diagnosis"] = kind
+                log_event(root, "task_diagnosed", {"id": task["id"], "kind": kind, "attempt": task["attempts"]})
+                print(f"[forge] {task['id']} attempt {task['attempts']} failed verification. Diagnosis: {kind}", flush=True)
                 # Self-heal: a broken verify_cmd is fixed once by the Architect. It is not the worker's fault.
-                if is_verify_broken(last_err) and not task.get("verify_repaired"):
+                if kind in VERIFY_FAULTS and not task.get("verify_repaired"):
                     try:
-                        new_cmd = repair_verify(root, api_url, architect_model, task, last_err)
+                        new_cmd = repair_verify(root, arch_url, architect_model, task, with_diagnosis(last_err))
                         task["verify_cmd"] = new_cmd
                         task["verify_repaired"] = True
                         task["attempts"] = max(0, task["attempts"] - 1)  # the repair does not cost a worker attempt
@@ -1029,9 +1144,10 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
             else:
                 attempt_diff = capture_attempt_diff(root)
                 git_rollback_working_tree(root)
-                if task["depth"] < max_depth:
+                kind = diagnose_failure(last_err)
+                if task["depth"] < max_depth and kind not in NO_SPLIT:
                     try:
-                        children = split_task_recursively(root, api_url, architect_model, task, last_err, attempt_diff)
+                        children = split_task_recursively(root, arch_url, architect_model, task, with_diagnosis(last_err), attempt_diff)
                         if children:
                             task["status"] = "split"
                             idx = tasks.index(task)
@@ -1044,7 +1160,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 # Last rung before BLOCKED: rewrite description and verify once, with a fresh attempt budget.
                 if not task.get("rewritten"):
                     try:
-                        obj = rewrite_task(root, api_url, architect_model, task, last_err, attempt_diff)
+                        obj = rewrite_task(root, arch_url, architect_model, task, with_diagnosis(last_err), attempt_diff)
                         task["description"] = obj["description"]
                         task["verify_cmd"] = obj["verify_cmd"]
                         task["rewritten"] = True
@@ -1062,15 +1178,6 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 save_tasks(root, state)
                 log_event(root, "task_blocked", {"id": task["id"], "depth": task["depth"]})
                 append_progress(root, f"BLOCKED `{task['id']}` at depth {task['depth']}.")
-
-        # Acceptance: once nothing is left, run the whole project gate. Report the result; do not hide a failure.
-        if not any(t.get("status") in ("pending", "blocked", "in_progress") for t in load_tasks(root)["tasks"]):
-            acc_ok, acc_out = run_gate(root, stack, include_smoke=True)
-            log_event(root, "acceptance", {"ok": acc_ok, "stack": stack["id"]})
-            append_progress(root, f"ACCEPTANCE {'PASS' if acc_ok else 'FAIL'} ({stack['id']})" + ("" if acc_ok else f": {acc_out[:300]}"))
-            print(f"[forge] Acceptance ({stack['id']}): {'PASS' if acc_ok else 'FAIL'}", flush=True)
-            if not acc_ok:
-                print(acc_out, flush=True)
 
         elapsed_m = round((time.time() - t_start) / 60.0, 2)
         print(f"\n[forge] Run finished in {elapsed_m} min.", flush=True)
@@ -1118,6 +1225,9 @@ def main():
     p_run.add_argument("--prevent-sleep", action="store_true", help="Re-exec under macOS caffeinate -i to prevent sleep")
     p_run.add_argument("--unblock", action="store_true", help="Reset blocked nodes back to pending on startup")
     p_run.add_argument("--stack", choices=list(STACKS), help="Override the saved stack for this run")
+    p_run.add_argument("--architect-api-url", default=os.environ.get("FORGE_ARCHITECT_API_URL"),
+                       help="OpenAI-compatible endpoint for Architect roles (plan repair, split, rewrite, fixes). Default: --api-url")
+    p_run.add_argument("--max-fix-rounds", type=int, default=2, help="Acceptance fix rounds before giving up (default: 2)")
 
     p_st = sub.add_parser("status", help="Show DAG status and progress")
     p_st.add_argument("--dir", default=".")
@@ -1134,7 +1244,8 @@ def main():
         if args.prevent_sleep and shutil.which("caffeinate") and not os.environ.get("FORGE_CAFFEINATED"):
             env = {**os.environ, "FORGE_CAFFEINATED": "1"}
             os.execvpe("caffeinate", ["caffeinate", "-i", sys.executable, *sys.argv], env)
-        run_loop(root, args.api_url, args.architect_model, args.worker_model, args.hours, args.max_depth, args.continuous, unblock=args.unblock, stack_override=args.stack)
+        run_loop(root, args.api_url, args.architect_model, args.worker_model, args.hours, args.max_depth, args.continuous, unblock=args.unblock, stack_override=args.stack,
+                 architect_api_url=args.architect_api_url, max_fix_rounds=args.max_fix_rounds)
     elif args.cmd == "status":
         print_status(root)
 

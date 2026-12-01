@@ -82,6 +82,55 @@ check("worker stopped early after 2 turns", len(seen) == 2)
 check("worker got verify feedback after a bad edit", "verify_cmd after your edits: FAIL" in seen[1])
 check("out-of-scope file was not written", not (W / "other.py").exists())
 
+# failure diagnosis
+check("diag interface", lf.diagnose_failure("TypeError: photo is not a function") == "interface_mismatch")
+check("diag missing dep", lf.diagnose_failure("Error: Cannot find module 'sharp'") == "missing_dependency")
+check("diag relative module is verify", lf.diagnose_failure("Error: Cannot find module './src/x'") == "verify_broken")
+check("diag timeout", lf.diagnose_failure("TIMEOUT: command exceeded 120s") == "timeout")
+check("diag gate", lf.diagnose_failure("PROJECT GATE FAILED (node):\n...") == "gate")
+check("diag rust", lf.diagnose_failure("error[E0425]: cannot find function `foo`") == "interface_mismatch")
+check("diag default logic", lf.diagnose_failure("AssertionError: 4 != 5") == "logic")
+check("diagnosis text has hint", lf.with_diagnosis("is not a function").startswith("DIAGNOSIS: interface_mismatch."))
+
+# per-endpoint API key
+import os
+os.environ["FORGE_ARCHITECT_API_URL"] = "https://arch.example/v1"; os.environ["FORGE_ARCHITECT_API_KEY"] = "k1"
+os.environ.pop("FORGE_API_KEY", None)
+check("architect key only on architect url", lf.llm_headers("https://arch.example/v1").get("Authorization") == "Bearer k1"
+      and "Authorization" not in lf.llm_headers("http://127.0.0.1:1234/v1"))
+for k in ("FORGE_ARCHITECT_API_URL", "FORGE_ARCHITECT_API_KEY"):
+    os.environ.pop(k)
+
+# full run_loop with a scripted LLM: acceptance fails, a fix round is planned, worker fixes, acceptance passes
+A = pathlib.Path(tempfile.mkdtemp())
+subprocess.run("git init -q && git commit -q --allow-empty -m init", shell=True, cwd=A)
+(A / "requirements.txt").write_text("")
+(A / "app.py").write_text("def ok():\n    return False\n")
+lf.save_stack(A, "python")
+lf.save_smoke_cmd(A, "python3 -B -c \"import app; assert app.ok()\"")
+(A / ".forge" / "CONTRACT.md").write_text("app.ok() returns True")
+lf.save_tasks(A, {"milestone": 1, "tasks": [{"id": "T1", "title": "app", "description": "", "depends_on": [], "files_owned": ["app.py"],
+               "verify_cmd": "python3 -B -m unittest", "depth": 0, "status": "done", "attempts": 1, "max_attempts": 3}]})
+subprocess.run("git add -A && git commit -q -m base", shell=True, cwd=A)
+calls = {"arch": 0, "worker": 0}
+def scripted(api_url, model, messages, tools=None, max_tokens=0, retries=0):
+    if tools:
+        calls["worker"] += 1
+        writes = [tc(10, "app.py", "def ok():\n    return True\n"),
+                  tc(11, "test_app.py", "import unittest, app\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(app.ok())\n")]
+        return {"content": "", "tool_calls": writes}, "tool_calls", {}, 0.0
+    calls["arch"] += 1
+    arr = [{"title": "make ok true", "description": "ok() returns True", "files_owned": ["app.py", "test_app.py"],
+            "verify_cmd": "python3 -B -m unittest test_app"}]
+    return {"content": _json.dumps(arr)}, "stop", {}, 0.0
+lf.call_llm = scripted
+lf.run_loop(A, "x", "m", "m", max_hours=0.2, max_depth=1, continuous=False)
+final = lf.load_tasks(A)
+evs = [_json.loads(l)["event"] for l in (A / ".forge" / "events.jsonl").read_text().splitlines()]
+check("acceptance failed first, then passed", evs.count("acceptance") == 2)
+check("one fix round planned", final.get("fix_round") == 1 and any(t["id"] == "F1-T1" and t["status"] == "done" for t in final["tasks"]))
+check("architect called once, worker once", calls == {"arch": 1, "worker": 1})
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")
