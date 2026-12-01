@@ -124,6 +124,22 @@ def read_events(root: pathlib.Path, n: int = 12) -> list[dict]:
     return out
 
 
+def pipeline_state(root: pathlib.Path) -> dict:
+    """Stack, smoke command and fix round, as saved by local-forge."""
+    fd = root / ".forge"
+    def _load(name):
+        try:
+            return json.loads((fd / name).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+    return {
+        "stack": _load("stack.json").get("stack"),
+        "smoke_cmd": _load("gate.json").get("smoke_cmd", ""),
+        "fix_round": _load("tasks.json").get("fix_round", 0),
+        "milestone": _load("tasks.json").get("milestone", 1),
+    }
+
+
 def build_snapshot(root: pathlib.Path) -> dict:
     tasks = read_tasks(root)
     # Leaf nodes are the work. Split parents are structure, not work.
@@ -147,9 +163,15 @@ def build_snapshot(root: pathlib.Path) -> dict:
         "done": done,
         "pct": round(100 * done / total_leaves, 1) if total_leaves else 0,
         "nodes": [{"id": t["id"], "status": t["status"], "attempts": t.get("attempts", 0),
+                   "max_attempts": t.get("max_attempts", 3),
                    "depth": t.get("depth", 0), "title": t.get("title", ""),
+                   "description": (t.get("description") or "")[:600],
+                   "depends_on": t.get("depends_on") or [], "files_owned": t.get("files_owned") or [],
+                   "verify_cmd": t.get("verify_cmd", ""), "diagnosis": t.get("last_diagnosis"),
+                   "last_error": (t.get("last_error") or "")[-600:],
                    "repaired": bool(t.get("verify_repaired")), "rewritten": bool(t.get("rewritten"))}
                   for t in tasks],
+        "pipeline": pipeline_state(root),
         "events": events,
         "recent_done": len(done_events),
         "run": run,

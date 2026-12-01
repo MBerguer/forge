@@ -105,7 +105,7 @@ PAGE = r"""<!doctype html><html lang="es"><head><meta charset="utf-8">
 <title>FORGE · telemetría</title>
 <style>
 :root{--bg:#000;--fg:#f5f5f7;--mut:#86868b;--dim:#48484a;--hair:rgba(255,255,255,.10);--hair2:rgba(255,255,255,.2);
-  --ok:#3ddc84;--run:#ffb020;--bad:#e82127;--pend:#5b5f66;--split:#8aa4ff;color-scheme:dark}
+  --ok:#3ddc84;--run:#ffb020;--bad:#e82127;--pend:#5b5f66;--split:#8aa4ff;--blue:#7fdbff;--rose:#ff6b9a;color-scheme:dark}
 *{box-sizing:border-box}
 html,body{margin:0;height:100%;background:var(--bg);color:var(--fg)}
 body{font:13px/1.45 "Inter",-apple-system,system-ui,"Helvetica Neue",sans-serif;-webkit-font-smoothing:antialiased;overflow:hidden;
@@ -195,11 +195,56 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font:11px/1.55 "SF Mono"
 .tile .v small{font-size:14px;font-weight:300;color:var(--mut);margin-left:3px;letter-spacing:0}
 .tile .s{font-size:10.5px;color:var(--dim);position:relative;z-index:1;white-space:nowrap}
 .tile .ghost{height:62%}
+
+/* header badges */
+.badge{font-size:10px;letter-spacing:.18em;text-transform:uppercase;padding:3px 8px;border:1px solid var(--hair2);color:var(--mut);white-space:nowrap}
+.badge b{font-weight:500;color:var(--fg)}
+.badge.ok{border-color:rgba(61,220,132,.5);color:var(--ok)} .badge.bad{border-color:rgba(232,33,39,.6);color:#ff8a8d}
+
+/* left panel view switch */
+.mid.graphmode{grid-template-columns:minmax(0,1.7fr) minmax(0,1fr)}
+.view{display:none;flex:1;min-height:0;flex-direction:column} .view.on{display:flex}
+.legend{display:flex;gap:14px;margin-left:auto;font-size:9.5px;letter-spacing:.14em;color:var(--dim);text-transform:uppercase}
+.legend i{display:inline-block;width:6px;height:6px;border-radius:50%;margin-right:6px;vertical-align:1px}
+.legend .ln{display:inline-block;width:14px;height:0;border-top:1px dashed var(--blue);margin-right:6px;vertical-align:3px}
+
+/* graph */
+.graph{flex:1;min-height:0;position:relative}
+.graph svg{position:absolute;inset:0;width:100%;height:100%;display:block;overflow:visible}
+.graph .tree{fill:none;stroke:rgba(138,164,255,.35);stroke-width:1}
+.graph .dep{fill:none;stroke:rgba(127,219,255,.16);stroke-width:1;stroke-dasharray:3 3}
+.graph .dep.hl{stroke:rgba(127,219,255,.95);stroke-dasharray:none;stroke-width:1.4}
+.graph .tree.hl{stroke:rgba(138,164,255,.95)}
+.graph .nd{cursor:pointer}
+.graph .nd text{font:10px "SF Mono",ui-monospace,Menlo,monospace;fill:var(--mut);text-anchor:middle;pointer-events:none}
+.graph .nd.sel text{fill:var(--fg)}
+.graph .halo{fill:none;stroke:#ffb020;stroke-width:1.5;animation:halo 1.6s ease-out infinite;transform-box:fill-box;transform-origin:center}
+@keyframes halo{0%{opacity:.9;transform:scale(1)}100%{opacity:0;transform:scale(2.6)}}
+.graph .flag{font:600 8px "SF Mono",ui-monospace,Menlo,monospace;fill:var(--rose)}
+.detail{flex:none;height:118px;border-top:1px solid var(--hair);padding-top:10px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px 24px;font-size:11.5px;overflow:hidden}
+.detail .t1{grid-column:1/-1;display:flex;align-items:baseline;gap:12px;white-space:nowrap;overflow:hidden}
+.detail .t1 .id{font-size:18px;font-weight:300;letter-spacing:-.01em}
+.detail .t1 .ti{color:var(--mut);overflow:hidden;text-overflow:ellipsis}
+.detail .kv{color:var(--dim);font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;margin-right:8px}
+.detail .cell{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.detail .err{grid-column:1/-1;color:#ff8a8d;font:10.5px/1.45 "SF Mono",ui-monospace,Menlo,monospace;white-space:pre-wrap;max-height:34px;overflow:hidden}
+
+/* diagnosis tab */
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px}
+.chip{font-size:10px;letter-spacing:.14em;text-transform:uppercase;padding:4px 9px;border:1px solid var(--hair2);color:var(--mut)}
+.chip.ok{color:var(--ok);border-color:rgba(61,220,132,.45)} .chip.bad{color:#ff8a8d;border-color:rgba(232,33,39,.5)}
+.kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0;margin-bottom:20px;border-top:1px solid var(--hair)}
+.kpis div{padding:10px 0 4px}
+.kpis .n{font-size:30px;font-weight:200;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+.kpis .l{font-size:9.5px;color:var(--mut);letter-spacing:.16em;text-transform:uppercase}
+.sub3{margin:0 0 10px;font-size:9.5px;font-weight:500;color:var(--mut);text-transform:uppercase;letter-spacing:.22em}
 </style></head><body>
 <header>
   <div class="brand">FORGE<span>TELEMETRÍA</span></div>
   <span class="live" id="live"><i></i><span id="livetxt">conectando</span></span>
   <span class="grow"></span>
+  <span class="badge" id="bStack">stack <b>–</b></span>
+  <span class="badge" id="bAcc">aceptación <b>pendiente</b></span>
   <span class="mono mut" id="proj" style="font-size:11px;letter-spacing:.1em"></span>
   <span class="mono dim" id="clock" style="font-size:11px;letter-spacing:.1em"></span>
 </header>
@@ -220,16 +265,34 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font:11px/1.55 "SF Mono"
   </section>
 
   <!-- MID -->
-  <section class="mid">
+  <section class="mid graphmode" id="mid">
     <div class="panel">
-      <h3>Línea de tiempo <span class="dim" style="letter-spacing:.05em;text-transform:none;font-size:11px">cada nodo, de arranque a fin</span></h3>
-      <div class="gantt" id="gantt"></div>
-      <div class="axis" id="axis"></div>
+      <h3>
+        <div class="tabs" id="views">
+          <button data-view="graph" class="on">Grafo</button>
+          <button data-view="time">Línea de tiempo</button>
+        </div>
+        <span class="legend" id="legend">
+          <span><i style="background:var(--ok)"></i>hecho</span><span><i style="background:var(--run)"></i>en curso</span>
+          <span><i style="background:var(--pend)"></i>pendiente</span><span><i style="background:var(--bad)"></i>bloqueado</span>
+          <span><i style="border:1.5px solid var(--split);width:7px;height:7px;box-sizing:border-box"></i>dividido</span>
+          <span><span class="ln"></span>depende de</span>
+        </span>
+      </h3>
+      <div class="view on" id="vgraph">
+        <div class="graph" id="graph"></div>
+        <div class="detail" id="detail"></div>
+      </div>
+      <div class="view" id="vtime">
+        <div class="gantt" id="gantt"></div>
+        <div class="axis" id="axis"></div>
+      </div>
     </div>
     <div class="panel">
       <h3>
         <div class="tabs" id="tabs">
-          <button data-tab="tree" class="on">Nodos</button>
+          <button data-tab="diag" class="on">Pipeline</button>
+          <button data-tab="tree">Nodos</button>
           <button data-tab="events">Eventos</button>
           <button data-tab="hist">Intentos</button>
           <button data-tab="log">Log</button>
@@ -343,10 +406,95 @@ function renderGantt(m){
   $('axis').innerHTML=`<span>${hhmm(t0)}</span><span>${hhmm(t0+span/2)}</span><span>${hhmm(t1)}</span>`;
 }
 
-let TAB='tree', LAST=null;
+const DIAG_ES={fake_pass:'falso pase',timeout:'timeout',gate:'rompió el gate',missing_dependency:'dependencia faltante',
+  interface_mismatch:'interfaz desalineada',verify_broken:'verify roto',logic:'lógica'};
+let VIEW='graph', HOVER=null, PIN=null;
+
+/* Decomposition tree (split parent -> children) laid out top-down, plus dependency arcs between nodes. */
+function renderGraph(s){
+  const host=$('graph'); const nodes=s.nodes||[];
+  if(!nodes.length){ host.innerHTML='<div class="empty">Sin plan todavía.</div>'; $('detail').innerHTML=''; return; }
+  const byId=new Map(nodes.map(n=>[n.id,n]));
+  const parentOf=id=>{ const i=id.lastIndexOf('.'); if(i<0) return null; const p=id.slice(0,i); return byId.has(p)?p:null; };
+  const kids=new Map(), roots=[];
+  nodes.forEach(n=>{ const p=parentOf(n.id); if(p){ if(!kids.has(p)) kids.set(p,[]); kids.get(p).push(n.id); } else roots.push(n.id); });
+  const pos=new Map(); let slot=0, maxD=0;
+  const walk=(id,d)=>{ maxD=Math.max(maxD,d); const ch=kids.get(id)||[];
+    if(!ch.length){ pos.set(id,{x:slot++,d}); return pos.get(id).x; }
+    const xs=ch.map(c=>walk(c,d+1)); const x=(xs[0]+xs[xs.length-1])/2; pos.set(id,{x,d}); return x; };
+  roots.forEach(r=>walk(r,0));
+  const W=host.clientWidth||800, H=host.clientHeight||300, padX=26, padT=46, padB=30;
+  const slots=Math.max(slot,1), sw=(W-2*padX)/slots;
+  const X=x=>padX+(x+.5)*sw, Y=d=> maxD? padT+d*(H-padT-padB)/maxD : H/2;
+  const P=id=>{ const p=pos.get(id); return [X(p.x),Y(p.d)]; };
+  let tree='', deps='';
+  kids.forEach((ch,p)=>ch.forEach(c=>{ const [x1,y1]=P(p), [x2,y2]=P(c), my=(y1+y2)/2;
+    tree+=`<path class="tree" data-a="${esc(p)}" data-b="${esc(c)}" d="M${x1},${y1} C${x1},${my} ${x2},${my} ${x2},${y2}"/>`; }));
+  nodes.forEach(n=>(n.depends_on||[]).forEach(dep=>{ if(!pos.has(dep)||n.status==='split') return;
+    const [x1,y1]=P(dep), [x2,y2]=P(n.id); const lift=Math.min(36,10+Math.abs(x2-x1)*.12);
+    deps+=`<path class="dep" data-a="${esc(dep)}" data-b="${esc(n.id)}" marker-end="url(#arr)" d="M${x1},${y1-8} Q${(x1+x2)/2},${Math.min(y1,y2)-8-lift} ${x2},${y2-8}"/>`; }));
+  const labelAll=sw>=22;
+  const nd=nodes.map(n=>{ const [x,y]=P(n.id), root=!parentOf(n.id), r=root?7.5:5.5, col=STATUS_COL[n.status]||C.pend;
+    const shape= n.status==='split'
+      ? `<circle r="${r}" cx="${x}" cy="${y}" fill="#000" stroke="${C.split}" stroke-width="1.5"/>`
+      : `<circle r="${r}" cx="${x}" cy="${y}" fill="${col}"/>`;
+    const halo= n.status==='in_progress'? `<circle class="halo" r="${r}" cx="${x}" cy="${y}"/>` : '';
+    const lbl= root? n.id : (labelAll? n.id.slice(n.id.lastIndexOf('.')) : '');
+    const flags=(n.repaired?'R':'')+(n.rewritten?'W':'');
+    const fl= flags? `<text class="flag" x="${x+r+2}" y="${y-r}">${flags}</text>` : '';
+    const sel=(n.id===(PIN||HOVER))?' sel':'';
+    return `<g class="nd${sel}" data-id="${esc(n.id)}"><circle r="13" cx="${x}" cy="${y}" fill="transparent"/>${halo}${shape}${fl}<text x="${x}" y="${root? y-r-7 : y+r+13}">${esc(lbl)}</text></g>`;
+  }).join('');
+  host.innerHTML=`<svg viewBox="0 0 ${W} ${H}"><defs><marker id="arr" viewBox="0 0 6 6" refX="5" refY="3" markerWidth="5" markerHeight="5" orient="auto"><path d="M0,0 L6,3 L0,6 z" fill="rgba(127,219,255,.6)"/></marker></defs>
+    <g>${tree}</g><g>${deps}</g><g>${nd}</g></svg>`;
+  host.querySelectorAll('.nd').forEach(g=>{
+    g.addEventListener('mouseenter',()=>{ HOVER=g.dataset.id; highlight(); renderDetail(s); });
+    g.addEventListener('mouseleave',()=>{ HOVER=null; highlight(); renderDetail(s); });
+    g.addEventListener('click',()=>{ PIN= PIN===g.dataset.id? null : g.dataset.id; highlight(); renderDetail(s); });
+  });
+  highlight(); renderDetail(s);
+}
+function highlight(){
+  const id=PIN||HOVER;
+  document.querySelectorAll('#graph path.dep, #graph path.tree').forEach(p=>p.classList.toggle('hl', !!id && (p.dataset.a===id||p.dataset.b===id)));
+  document.querySelectorAll('#graph .nd').forEach(g=>g.classList.toggle('sel', g.dataset.id===id));
+}
+function renderDetail(s){
+  const nodes=s.nodes||[];
+  const cur=nodes.find(n=>n.status==='in_progress') || nodes.filter(n=>n.status==='blocked').at(-1) || nodes.filter(n=>n.status==='pending')[0] || nodes.at(-1);
+  const n=nodes.find(x=>x.id===(PIN||HOVER)) || cur; if(!n){ $('detail').innerHTML=''; return; }
+  const mode= PIN? 'fijado' : HOVER? '' : 'siguiendo';
+  const err= n.last_error && n.status!=='done' ? `<div class="err">${esc(n.last_error.split('\n').slice(-3).join('\n'))}</div>` : '';
+  $('detail').innerHTML=`<div class="t1"><span class="id mono">${esc(n.id)}</span><span class="st ${esc(n.status)}"><i></i>${esc(STATUS_ES[n.status]||n.status)}</span>
+      <span class="ti">${esc(n.title)}</span><span class="grow"></span><span class="dim" style="font-size:10px;letter-spacing:.16em;text-transform:uppercase">${mode}</span></div>
+    <div class="cell"><span class="kv">verify</span><span class="mono">${esc(n.verify_cmd)}</span></div>
+    <div class="cell"><span class="kv">intentos</span>${n.attempts}/${n.max_attempts}${n.diagnosis?` <span class="kv" style="margin-left:14px">diagnóstico</span>${esc(DIAG_ES[n.diagnosis]||n.diagnosis)}`:''}</div>
+    <div class="cell"><span class="kv">archivos</span><span class="mono">${esc((n.files_owned||[]).join(', ')||'–')}</span></div>
+    <div class="cell"><span class="kv">depende de</span><span class="mono">${esc((n.depends_on||[]).join(', ')||'–')}</span></div>${err}`;
+}
+function renderBadges(s,m){
+  const ps=s.pipeline||{}, acc=(m.pipeline&&m.pipeline.acceptance)||[];
+  $('bStack').innerHTML=`stack <b>${esc(ps.stack||'–')}</b>`;
+  const last=acc.at(-1), b=$('bAcc');
+  b.className='badge'+(last?(last.ok?' ok':' bad'):'');
+  b.innerHTML= last? `aceptación <b>${last.ok?'pasa':'falla'}</b> · ronda ${last.round}` : 'aceptación <b>pendiente</b>';
+}
+let TAB='diag', LAST=null;
 function renderTab(s,m){
   const b=$('tabbody');
-  if(TAB==='tree'){
+  if(TAB==='diag'){
+    const p=m.pipeline||{}, ps=s.pipeline||{}, ev=m.events||{}, se=m.series||{};
+    const acc=(p.acceptance||[]).map(a=>`<span class="chip ${a.ok?'ok':'bad'}">ronda ${a.round} · ${a.ok?'pasa':'falla'}</span>`).join('');
+    const es=se.early_stop_turns||[];
+    const kp=[[p.gate_failed||0,'gate falló'],[se.early_stops||0,'cortes tempranos'],[es.length?f(avg(es),1):'–','turno medio de corte'],
+              [ev.verify_repaired||0,'verify reparados'],[ev.split||0,'divisiones'],[ev.rewritten||0,'reescrituras']];
+    const dg=Object.fromEntries(Object.entries(p.diagnoses||{}).map(([k,v])=>[DIAG_ES[k]||k,v]));
+    const hist=(obj,col)=>{ const en=Object.entries(obj); const mx=Math.max(...en.map(e=>e[1]),1); return en.length? en.map(([k,v])=>`<div class="r"><span>${esc(k)}</span><div class="t"><div style="width:${(v/mx*100).toFixed(1)}%;background:${col}"></div></div><span class="num" style="text-align:right">${v}</span></div>`).join('') : '<div class="empty">sin fallos diagnosticados</div>'; };
+    b.innerHTML=`<div class="chips"><span class="chip">stack · ${esc(ps.stack||'–')}</span><span class="chip">ronda de arreglos · ${ps.fix_round||0}</span>${acc||'<span class="chip">aceptación · pendiente</span>'}</div>
+      <div class="kpis">${kp.map(([n,l])=>`<div><div class="n">${n}</div><div class="l">${l}</div></div>`).join('')}</div>
+      <div class="sub3">Diagnóstico de fallos</div><div class="hist" style="margin-bottom:18px">${hist(dg,C.rose)}</div>
+      <div class="sub3">Smoke test</div><pre>${esc(ps.smoke_cmd||'sin smoke_cmd declarado')}</pre>`;
+  } else if(TAB==='tree'){
     const pipOf=n=>{ const a=Math.min(n.attempts,3); let h=''; for(let i=1;i<=3;i++){ const cls=i<=a?(n.status==='done'?'ok':(n.status==='blocked'?'fail':'on')):''; h+=`<i class="${cls}"></i>`; } return `<span class="pips">${h}</span>`; };
     b.innerHTML='<table><tr><th>nodo</th><th>estado</th><th>int.</th><th>título</th></tr>'+s.nodes.map(n=>
       `<tr><td class="mono">${'<span style="display:inline-block;width:'+(n.depth*12)+'px"></span>'}${esc(n.id)}</td>
@@ -354,11 +502,16 @@ function renderTab(s,m){
        <td>${pipOf(n)}</td>
        <td>${esc(n.title.slice(0,70))}${n.repaired?'<span class="tag">verify reparado</span>':''}${n.rewritten?'<span class="tag">reescrito</span>':''}</td></tr>`).join('')+'</table>';
   } else if(TAB==='events'){
-    const EVCOL={task_started:C.amber,task_done:C.ok,task_blocked:C.bad,task_split:C.split,task_rewritten:C.rose,verify_repaired:C.teal,plan_created:C.blue,milestone_expanded:C.blue};
-    const EVLBL={task_started:'arranca',task_done:'terminado',task_blocked:'bloqueado',task_split:'dividido',task_rewritten:'reescrito',verify_repaired:'verify reparado',plan_created:'plan creado',milestone_expanded:'nuevo hito'};
+    const EVCOL={task_started:C.amber,task_done:C.ok,task_blocked:C.bad,task_split:C.split,task_rewritten:C.rose,verify_repaired:C.teal,plan_created:C.blue,milestone_expanded:C.blue,
+      task_diagnosed:C.rose,gate_failed:C.bad,acceptance:C.white,fix_planned:C.amber};
+    const EVLBL={task_started:'arranca',task_done:'terminado',task_blocked:'bloqueado',task_split:'dividido',task_rewritten:'reescrito',verify_repaired:'verify reparado',plan_created:'plan creado',milestone_expanded:'nuevo hito',
+      task_diagnosed:'diagnóstico',gate_failed:'gate falló',acceptance:'aceptación',fix_planned:'ronda de arreglos'};
     const ev=s.events.slice().reverse().slice(0,30);
     b.innerHTML= ev.length? ev.map(e=>{
-      const id=e.id||(e.children? e.parent+' → '+e.children.join(', '):e.parent)||'';
+      let id=e.id||(e.children? e.parent+' → '+e.children.join(', '):e.parent)||'';
+      if(e.event==='task_diagnosed') id+=' · '+(DIAG_ES[e.kind]||e.kind);
+      if(e.event==='acceptance') id=(e.ok?'OK':'FALLA')+' · ronda '+(e.round||0);
+      if(e.event==='fix_planned') id='ronda '+e.round+' · '+e.count+' tareas';
       return `<div class="ev"><span class="t mono">${esc((e.ts||'').slice(11,19))}</span><span class="d" style="background:${EVCOL[e.event]||C.pend}"></span><div><span>${esc(EVLBL[e.event]||e.event)}</span> <span class="n mono">${esc(id)}</span></div></div>`;}).join('') : '<div class="empty">sin eventos</div>';
   } else if(TAB==='hist'){
     const hist=(obj,col,lab)=>{ const en=Object.entries(obj); const mx=Math.max(...en.map(e=>e[1]),1); return en.length? en.map(([k,v])=>`<div class="r"><span>${lab(k)}</span><div class="t"><div style="width:${(v/mx*100).toFixed(1)}%;background:${col}"></div></div><span class="num" style="text-align:right">${v}</span></div>`).join('') : '<div class="empty">–</div>'; };
@@ -379,7 +532,8 @@ function render(j){
   $('proj').textContent=s.project.split('/').slice(-2).join('/');
   $('clock').textContent=new Date().toLocaleTimeString('es-AR');
   renderHero(s,m,H);
-  renderGantt(m);
+  renderBadges(s,m);
+  if(VIEW==='graph') renderGraph(s); else renderGantt(m);
   renderTab(s,m);
 
   // tiles: last value big, ghost trend behind, hover shows sample
@@ -425,6 +579,15 @@ document.getElementById('tabs').addEventListener('click',e=>{
   document.querySelectorAll('#tabs button').forEach(x=>x.classList.toggle('on',x===b));
   if(lastState&&lastState.snap) renderTab(lastState.snap,lastState.metrics);
 });
+document.getElementById('views').addEventListener('click',e=>{
+  const b=e.target.closest('button'); if(!b) return;
+  VIEW=b.dataset.view;
+  document.querySelectorAll('#views button').forEach(x=>x.classList.toggle('on',x===b));
+  $('vgraph').classList.toggle('on',VIEW==='graph'); $('vtime').classList.toggle('on',VIEW==='time');
+  $('mid').classList.toggle('graphmode',VIEW==='graph'); $('legend').style.display= VIEW==='graph'?'':'none';
+  if(lastState&&lastState.snap) render(lastState);
+});
+window.addEventListener('resize',()=>{ if(lastState&&lastState.snap&&VIEW==='graph') renderGraph(lastState.snap); });
 tick(); setInterval(tick,2000);
 </script></body></html>
 """

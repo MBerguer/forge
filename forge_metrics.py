@@ -15,6 +15,7 @@ UTC = dt.timezone.utc
 TOKEN_LINE = re.compile(r"\[worker:(?P<id>[^\]]+)\] turn=(?P<turn>\d+) dt=(?P<dt>[\d.]+)s tcs=(?P<tcs>\d+) in=(?P<tin>\d+) out=(?P<tout>\d+)")
 VERIFY_LINE = re.compile(r"\[verify:(?P<id>[^\]]+)\] cmd=.*-> (?P<res>PASS|FAIL)")
 ATTEMPT_FAIL = re.compile(r"\[forge\] (?P<id>\S+) attempt (?P<n>\d+) failed verification")
+EARLY_STOP = re.compile(r"verify passed after turn (?P<turn>\d+), stopping early")
 
 
 def parse_ts(s: str | None) -> float | None:
@@ -85,6 +86,25 @@ def eta(remaining_leaves: int, avg_seconds: float | None) -> dict:
     return {"remaining": remaining_leaves, "eta_seconds": round(lo), "eta_high_seconds": round(hi)}
 
 
+def pipeline_signals(events: list[dict]) -> dict:
+    """Signals from the newer pipeline stages: failure diagnosis, project gate, acceptance rounds."""
+    diag: dict[str, int] = {}
+    acceptance, gate_failed, fixes = [], 0, 0
+    for e in events:
+        ev = e.get("event")
+        if ev == "task_diagnosed":
+            k = e.get("kind", "logic")
+            diag[k] = diag.get(k, 0) + 1
+        elif ev == "gate_failed":
+            gate_failed += 1
+        elif ev == "acceptance":
+            acceptance.append({"ts": e.get("ts"), "ok": bool(e.get("ok")), "round": e.get("round", 0)})
+        elif ev == "fix_planned":
+            fixes += e.get("count", 0)
+    return {"diagnoses": dict(sorted(diag.items(), key=lambda kv: -kv[1])), "gate_failed": gate_failed,
+            "acceptance": acceptance, "fix_tasks": fixes}
+
+
 def event_counts(events: list[dict]) -> dict:
     c = {"started": 0, "done": 0, "blocked": 0, "split": 0, "rewritten": 0, "verify_repaired": 0, "plan": 0}
     for e in events:
@@ -127,7 +147,7 @@ def depth_histogram(tasks: list[dict]) -> dict:
 def run_log_series(path: pathlib.Path | None, limit: int = 240) -> dict:
     """Per-turn series from the newest run log: LLM latency, prompt size, output tokens, and verify results."""
     out = {"turn_dt": [], "prompt_tok": [], "out_tok": [], "tok_s": [], "verify": [], "attempt_fail": 0,
-           "last_verify_output": "", "nodes_seen": []}
+           "last_verify_output": "", "nodes_seen": [], "early_stops": 0, "early_stop_turns": []}
     if not path or not path.exists():
         return out
     lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
@@ -165,6 +185,10 @@ def run_log_series(path: pathlib.Path | None, limit: int = 240) -> dict:
                 cap_buf.append(line.strip())
         if ATTEMPT_FAIL.search(line):
             out["attempt_fail"] += 1
+        es = EARLY_STOP.search(line)
+        if es:
+            out["early_stops"] += 1
+            out["early_stop_turns"].append(int(es.group("turn")))
     for k in ("turn_dt", "prompt_tok", "out_tok", "tok_s", "verify"):
         out[k] = out[k][-limit:]
     out["nodes_seen"] = seen[-12:]
@@ -186,6 +210,7 @@ def compute(root: pathlib.Path, tasks: list[dict], run_log: pathlib.Path | None,
         "throughput": tp,
         "eta": eta(remaining, tp["avg_node_seconds_recent5"]),
         "events": event_counts(events),
+        "pipeline": pipeline_signals(events),
         "attempts_hist": attempt_histogram(tasks),
         "depth_hist": depth_histogram(tasks),
         "series": series,
