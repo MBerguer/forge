@@ -100,6 +100,10 @@ def _npm_test(root: pathlib.Path) -> bool:
     return bool(script) and "no test specified" not in script
 
 
+def _node_tests_without_script(root: pathlib.Path) -> bool:
+    return (root / "tests").is_dir() and not _npm_test(root)
+
+
 def _python_tests(root: pathlib.Path) -> bool:
     return (root / "tests").is_dir() or any(root.glob("test_*.py")) or any(root.glob("tests/test_*.py"))
 
@@ -115,6 +119,7 @@ STACKS = {
                  "Run TypeScript with the project's own tooling (tsc or tsx). Servers export createServer() and call listen() only when run directly.",
         "verify_example": "npx tsc --noEmit && npx tsx tests/store.test.ts",
         "gate": [("npx tsc --noEmit", _has("tsconfig.json")), ("npm test --silent", _npm_test)],
+        "test_runner": r"npm (run )?test|npx (tsx|vitest|jest)\b|node --test",
     },
     "node": {
         "markers": ["package.json"],
@@ -122,7 +127,8 @@ STACKS = {
         "rules": "Node.js with CommonJS (.js). Verify with `node --check <file>` and `node --test <file>`. Never mix .ts files with plain node. "
                  "Servers export createServer() and call listen() only when run directly (require.main === module).",
         "verify_example": "node --check src/store.js && node --test tests/store.test.js",
-        "gate": [("npm test --silent", _npm_test)],
+        "gate": [("npm test --silent", _npm_test), ("node --test", _node_tests_without_script)],
+        "test_runner": r"node --test|npm (run )?test|npx (vitest|jest)\b",
     },
     "rust": {
         "markers": ["Cargo.toml"],
@@ -131,6 +137,7 @@ STACKS = {
                  "Return Result for fallible functions, and never call unwrap() or expect() outside tests. Add a crate only when the task names it.",
         "verify_example": "cargo check && cargo test store::",
         "gate": [("cargo check", _has("Cargo.toml")), ("cargo test", _has("Cargo.toml"))],
+        "test_runner": r"cargo (test|nextest)",
     },
     "go": {
         "markers": ["go.mod"],
@@ -139,6 +146,7 @@ STACKS = {
                  "Exported identifiers start with an uppercase letter. Handle every error value, never discard one with _.",
         "verify_example": "go vet ./... && go test ./store/...",
         "gate": [("go vet ./...", _has("go.mod")), ("go test ./...", _has("go.mod"))],
+        "test_runner": r"go test",
     },
     "python": {
         "markers": ["pyproject.toml", "requirements.txt", "setup.py"],
@@ -150,6 +158,7 @@ STACKS = {
             ("python -m compileall -q .", _has("pyproject.toml", "requirements.txt", "setup.py")),
             ("python -m pytest -q; r=$?; [ $r -eq 0 ] || [ $r -eq 5 ]", _python_tests),  # pytest exit 5 = no tests collected
         ],
+        "test_runner": r"pytest|-m unittest",
     },
     "java": {
         "markers": ["pom.xml"],
@@ -158,6 +167,7 @@ STACKS = {
                  "One public class per file, named after the file. Never swallow exceptions silently.",
         "verify_example": "mvn -q -DskipTests compile && mvn -q test -Dtest=StoreTest",
         "gate": [("mvn -q -DskipTests compile", _has("pom.xml")), ("mvn -q test", _has("pom.xml"))],
+        "test_runner": r"mvn .*\btest\b|gradle.*\btest\b",
     },
     "generic": {
         "markers": [],
@@ -166,8 +176,17 @@ STACKS = {
                  "Never use a verify_cmd that only echoes text or returns true.",
         "verify_example": "the language's own compile or test command",
         "gate": [],
+        "test_runner": None,
     },
 }
+
+
+# Applies to every stack. One-off inline checks vanish after the node; test files stay and form the regression suite.
+TEST_RULE = (
+    "Each task that adds behavior owns a test file (listed in its files_owned) and its verify_cmd runs that file "
+    "with the stack's test runner. Never verify with inline one-liners (node -e, python -c) or with existence checks "
+    "(grep, test -f, ls, cat). Tests stay in the repo, so later tasks cannot silently break earlier ones."
+)
 
 
 def stack_path(root: pathlib.Path) -> pathlib.Path:
@@ -209,7 +228,7 @@ def save_stack(root: pathlib.Path, sid: str):
 # Output that means a check did not really run, even when the exit code is 0.
 # A test runner that skips everything, or a check that could not reach its target, must not count as a pass.
 FAKE_PASS_PATTERNS = re.compile(
-    r"(?i)server not reachable|\b\d+ skipped\b|\bskipped:|\bno tests? (found|ran|collected)\b|"
+    r"(?i)server not reachable|\b[1-9]\d* skipped\b|\bskipped:|--- SKIP|\bno tests? (found|ran|collected)\b|"
     r"\b0 tests? (run|ran|executed)\b|\bstructure verified\b|\btodo\b test|\bpending\b test"
 )
 
@@ -345,10 +364,14 @@ def list_project_files(root: pathlib.Path, limit: int = 120) -> list[str]:
     return files
 
 
-def exec_tool(root: pathlib.Path, name: str, args: dict) -> str:
+def exec_tool(root: pathlib.Path, name: str, args: dict, allowed: set[str] | None = None) -> str:
     try:
         if name == "write_file":
             p = safe_path(root, args["path"])
+            rel = str(p.relative_to(root.resolve()))
+            if allowed and rel not in allowed:
+                # Ownership keeps workers from editing other tasks' code or tests to make their own check pass.
+                return f"ERROR: {rel} is outside this task's files_owned ({', '.join(sorted(allowed))}). Edit only those files."
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(args["content"], encoding="utf-8")
             return f"Wrote {args['path']} ({len(args['content'])} bytes)"
@@ -472,14 +495,28 @@ def is_verify_broken(err: str) -> bool:
     return bool(BROKEN_VERIFY_PATTERNS.search(err or ""))
 
 
+WEAK_CHECK_HEADS = {"grep", "egrep", "test", "[", "ls", "cat", "wc", "echo", "true", "stat", "file", "head", "tail", ":"}
+
+
+def is_weak_verify(vc: str) -> bool:
+    """True when every step of the command only checks that files or text exist."""
+    steps = [s.strip() for s in re.split(r"&&|\|\||;|\|", vc) if s.strip()]
+    return bool(steps) and all(s.split()[0] in WEAK_CHECK_HEADS for s in steps)
+
+
 def validate_plan_tasks(tasks: list[dict], stack_id: str = "generic") -> list[str]:
     """Static checks on the Architect output. Returns human-readable issues to feed back for a retry.
     Generic checks run for every stack. Node-specific checks run only for node stacks."""
     issues = []
+    runner = STACKS.get(stack_id, {}).get("test_runner")
     for t in tasks:
         vc = (t.get("verify_cmd") or "").strip()
         if vc in ("", "true", ":"):
             issues.append(f"{t['id']}: verify_cmd is empty or trivial. It must call the toolchain's real check.")
+        elif is_weak_verify(vc):
+            issues.append(f"{t['id']}: verify_cmd only checks that files or text exist. It must run a test of the behavior.")
+        elif runner and not re.search(runner, vc):
+            issues.append(f"{t['id']}: verify_cmd must run a test file with the {stack_id} test runner. {TEST_RULE}")
         if stack_id == "node" and re.search(r"\.ts\b", vc) and "tsx" not in vc:
             issues.append(f"{t['id']}: verify_cmd requires a .ts file with plain node. Use the .js path only.")
         if stack_id.startswith("node") and "node -e" in vc and re.search(r"\b0x[0-9A-Fa-f]+\s*,\s*[A-Za-z_]\w*\b", vc):
@@ -494,6 +531,36 @@ def _parse_json_obj(text: str) -> dict:
     if not isinstance(obj, dict):
         raise ValueError("expected a JSON object")
     return obj
+
+
+def dependency_context(root: pathlib.Path, tasks: list[dict], task: dict, per_file: int = 2500, total: int = 9000) -> str:
+    """Current code of files owned by the task's direct dependencies, so the worker sees real export names."""
+    by_id = {t["id"]: t for t in tasks}
+    seen, parts, size = set(task.get("files_owned") or []), [], 0
+    for dep_id in task.get("depends_on") or []:
+        for rel in (by_id.get(dep_id) or {}).get("files_owned") or []:
+            p = root / rel
+            if rel in seen or not p.is_file():
+                continue
+            seen.add(rel)
+            chunk = f"--- {rel} ---\n{p.read_text(encoding='utf-8', errors='ignore')[:per_file]}"
+            if size + len(chunk) > total:
+                return "\n\n".join(parts)
+            parts.append(chunk)
+            size += len(chunk)
+    return "\n\n".join(parts)
+
+
+def capture_attempt_diff(root: pathlib.Path, limit: int = 4000) -> str:
+    """What the worker wrote in its failed attempts, taken before rollback, so split and rewrite can learn from it."""
+    _, diff, _ = run_sh("git diff", root)
+    _, untracked, _ = run_sh("git ls-files --others --exclude-standard -- . ':!.forge'", root)
+    parts = [diff.strip()]
+    for rel in untracked.split():
+        p = root / rel
+        if p.is_file():
+            parts.append(f"--- new file {rel} ---\n{p.read_text(encoding='utf-8', errors='ignore')[:1500]}")
+    return "\n".join(x for x in parts if x)[:limit] or "(no changes)"
 
 
 def owned_snippets(root: pathlib.Path, task: dict, limit: int = 3000) -> str:
@@ -529,7 +596,7 @@ def repair_verify(root: pathlib.Path, api_url: str, model: str, task: dict, err:
     return new_cmd.strip()
 
 
-def rewrite_task(root: pathlib.Path, api_url: str, model: str, task: dict, err: str) -> dict:
+def rewrite_task(root: pathlib.Path, api_url: str, model: str, task: dict, err: str, attempt_diff: str = "") -> dict:
     """Last ladder step before BLOCKED: the Architect rewrites description and verify_cmd together."""
     contract = (forge_dir(root) / "CONTRACT.md").read_text(encoding="utf-8")
     files = "\n".join(list_project_files(root))
@@ -543,7 +610,8 @@ def rewrite_task(root: pathlib.Path, api_url: str, model: str, task: dict, err: 
         f"Shared Contract:\n{contract[:3000]}\n\nProject files:\n{files[:2000]}\n\n"
         f"Task [{task['id']}]: {task['title']}\n{task['description'][:1500]}\n\n"
         f"Current code of owned files (use the real export shapes, do not guess):\n{owned_snippets(root, task)}\n\n"
-        f"Current verify_cmd:\n{task['verify_cmd']}\n\nLast error:\n{err[:2000]}\n\nReturn ONLY the JSON object."
+        f"Current verify_cmd:\n{task['verify_cmd']}\n\nLast error:\n{err[:2000]}\n\n"
+        f"What the worker wrote before rollback:\n{attempt_diff[:3000] or '(nothing)'}\n\nReturn ONLY the JSON object."
     )
     msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}], max_tokens=4096)
     obj = _parse_json_obj(msg.get("content") or "")
@@ -591,6 +659,7 @@ def run_plan(root: pathlib.Path, api_url: str, model: str, idea_text: str, stack
         "CRITICAL RULES:\n"
         "- Prefer zero external dependencies or standard toolchains already installed.\n"
         f"- Stack rules ({stack['id']}): {stack['rules']}\n"
+        f"- Tests: {TEST_RULE}\n"
         "- Keep each task small enough for a focused local coding worker with a fresh 4K-token context."
     )
     user_prompt = (
@@ -639,7 +708,7 @@ def run_plan(root: pathlib.Path, api_url: str, model: str, idea_text: str, stack
 # =========================
 # PHASE 2: RECURSIVE SPLIT
 # =========================
-def split_task_recursively(root: pathlib.Path, api_url: str, model: str, task: dict, last_error: str) -> list[dict]:
+def split_task_recursively(root: pathlib.Path, api_url: str, model: str, task: dict, last_error: str, attempt_diff: str = "") -> list[dict]:
     contract = (forge_dir(root) / "CONTRACT.md").read_text(encoding="utf-8")
     sys_prompt = (
         "You are a Divide-and-Conquer Decomposition Specialist. An atomic coding task failed verification "
@@ -653,6 +722,8 @@ def split_task_recursively(root: pathlib.Path, api_url: str, model: str, task: d
         f"Shared Contract:\n{contract[:4000]}\n\n"
         f"Failed Task:\n{json.dumps(task, indent=2)}\n\n"
         f"Last Verification Error:\n{last_error[:3000]}\n\n"
+        f"What the worker wrote before rollback (find the root cause here):\n{attempt_diff[:3000] or '(nothing)'}\n\n"
+        f"Tests: {TEST_RULE}\n\n"
         "Return ONLY the JSON array of 2-3 simpler sub-tasks."
     )
     print(f"[forge:split] Subdividing {task['id']} (depth {task['depth']} -> {task['depth']+1})...", flush=True)
@@ -690,7 +761,7 @@ def split_task_recursively(root: pathlib.Path, api_url: str, model: str, task: d
 # =========================
 # PHASE 3: RALPH WORKER
 # =========================
-def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict, prior_error: str = "") -> tuple[bool, str]:
+def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict, prior_error: str = "", dep_context: str = "") -> tuple[bool, str]:
     """Run a single atomic task in a FRESH context window (Ralph Loop), then run verify_cmd."""
     contract = (forge_dir(root) / "CONTRACT.md").read_text(encoding="utf-8")
     files = list_project_files(root)
@@ -705,8 +776,9 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
     sys_prompt = (
         "You are an autonomous local coding worker operating in a fresh-context Ralph Loop.\n"
         "Implement ONLY the assigned atomic task cleanly, following CONTRACT.md strictly.\n"
-        "Use write_file to create/update files and run_bash to test them. "
-        "Do NOT modify unrelated files. Finish concisely once verify_cmd passes."
+        "Use write_file to create/update files and run_bash to test them. write_file only accepts the Files Owned. "
+        "Use the real exports shown under Dependency Code; never guess names. "
+        "After each edit the forge runs the verify command and shows you its result. Stop once it passes."
     )
     user_parts = [
         f"## Assigned Task [{task['id']}]: {task['title']}\n{task['description']}",
@@ -717,6 +789,8 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
     ]
     if existing_snippets:
         user_parts.append("## Existing Owned Files\n" + "\n\n".join(existing_snippets))
+    if dep_context:
+        user_parts.append("## Dependency Code (read-only, written by earlier tasks)\n" + dep_context)
     if prior_error:
         user_parts.append(f"## Previous Attempt Failed — Fix This Exact Error\n```\n{prior_error[:3000]}\n```")
 
@@ -724,6 +798,7 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
         {"role": "system", "content": sys_prompt},
         {"role": "user", "content": "\n\n".join(user_parts)},
     ]
+    owned = {str(pathlib.PurePosixPath(f)) for f in (task.get("files_owned") or [])}
 
     for turn in range(1, 9):
         msg, finish, usage, dt = call_llm(api_url, model, messages, tools=WORKER_TOOLS, max_tokens=8192)
@@ -740,6 +815,7 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
         messages.append(asst)
         if not tcs:
             break
+        wrote = False
         for tc in tcs:
             fn = tc["function"]
             try:
@@ -747,8 +823,18 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
             except Exception as e:
                 res = f"ERROR parsing JSON args: {e}"
             else:
-                res = exec_tool(root, fn["name"], args)
+                res = exec_tool(root, fn["name"], args, allowed=owned)
+                wrote = wrote or (fn["name"] == "write_file" and res.startswith("Wrote"))
             messages.append({"role": "tool", "tool_call_id": tc["id"], "name": fn["name"], "content": res})
+        if wrote:
+            # Run the verify for the worker after each edit turn: it saves a tool turn and stops the loop on success.
+            vrc, vout, verr = run_sh(task["verify_cmd"], root, timeout=120)
+            vcomb = (vout + "\n" + verr).strip()
+            if vrc == 0 and not find_fake_pass(vcomb):
+                print(f"  [worker:{task['id']}] verify passed after turn {turn}, stopping early", flush=True)
+                break
+            tail = "\n".join(vcomb.splitlines()[-25:])
+            messages.append({"role": "user", "content": f"[forge] verify_cmd after your edits: FAIL (exit={vrc})\n```\n{tail}\n```\nFix the cause and write the files again."})
 
     # Deterministic Verification Gate (ground truth)
     rc, out, err = run_sh(task["verify_cmd"], root, timeout=120)
@@ -907,7 +993,8 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
             while task["attempts"] < task.get("max_attempts", 3) and time.time() < deadline:
                 task["attempts"] += 1
                 save_tasks(root, state)
-                passed, last_err = execute_worker_node(root, api_url, worker_model, task, prior_error=last_err)
+                passed, last_err = execute_worker_node(root, api_url, worker_model, task, prior_error=last_err,
+                                                       dep_context=dependency_context(root, tasks, task))
                 if passed:
                     # The node passed its own verify. The project gate checks that it did not break the rest.
                     gate_ok, gate_out = run_gate(root, stack)
@@ -940,10 +1027,11 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 log_event(root, "task_done", {"id": task["id"], "attempts": task["attempts"], "committed": committed})
                 append_progress(root, f"PASS `{task['id']}` ({task['title']}) in {task['attempts']} attempt(s).")
             else:
+                attempt_diff = capture_attempt_diff(root)
                 git_rollback_working_tree(root)
                 if task["depth"] < max_depth:
                     try:
-                        children = split_task_recursively(root, api_url, architect_model, task, last_err)
+                        children = split_task_recursively(root, api_url, architect_model, task, last_err, attempt_diff)
                         if children:
                             task["status"] = "split"
                             idx = tasks.index(task)
@@ -956,7 +1044,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 # Last rung before BLOCKED: rewrite description and verify once, with a fresh attempt budget.
                 if not task.get("rewritten"):
                     try:
-                        obj = rewrite_task(root, api_url, architect_model, task, last_err)
+                        obj = rewrite_task(root, api_url, architect_model, task, last_err, attempt_diff)
                         task["description"] = obj["description"]
                         task["verify_cmd"] = obj["verify_cmd"]
                         task["rewritten"] = True
