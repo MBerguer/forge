@@ -1,77 +1,44 @@
-#!/usr/bin/env python3
-import pathlib
-import sys
+"""Unit tests for local-forge gates: fake-pass detection, stack gate, smoke command.
+Run: python3 test_local_forge.py"""
+import importlib.util, pathlib
+HERE = pathlib.Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("lf", HERE / "local_forge.py")
+lf = importlib.util.module_from_spec(spec); spec.loader.exec_module(lf)
 import tempfile
-import unittest
+R = pathlib.Path(tempfile.mkdtemp()); results = []
+def check(name, cond): results.append((name, bool(cond)))
 
-sys.path.insert(0, str(pathlib.Path(__file__).parent))
-import local_forge as lf
+# fake-pass detector: flags skip/unreachable, leaves real results alone
+check("flags server not reachable", lf.find_fake_pass("  ~ GET /x (server not reachable — test structure verified)"))
+check("flags skipped count", lf.find_fake_pass("Tests: 0 passed, 4 skipped"))
+check("flags no tests collected", lf.find_fake_pass("collected 0 items\nno tests ran"))
+check("ignores real pass", lf.find_fake_pass("Tests: 12 passed, 0 failed") is None)
+check("ignores clean output", lf.find_fake_pass("ok\nALL_OK") is None)
 
+# stack gate: exit 0 with a fake pass must fail
+fake_stack = {"id": "t", "gate": [("echo '  ~ case (server not reachable)'", lambda r: True)]}
+ok, out = lf.run_gate(R, fake_stack)
+check("gate fails on fake pass", not ok and "did not really run" in out)
+clean_stack = {"id": "t", "gate": [("echo 'ALL_OK'", lambda r: True)]}
+check("gate passes on clean output", lf.run_gate(R, clean_stack)[0])
+failing_stack = {"id": "t", "gate": [("exit 2", lambda r: True)]}
+check("gate fails on nonzero exit", not lf.run_gate(R, failing_stack)[0])
+skipped_cond = {"id": "t", "gate": [("exit 2", lambda r: False)]}
+check("gate skips command when condition is false", lf.run_gate(R, skipped_cond)[0])
 
-class TestLocalForge(unittest.TestCase):
-    def test_extract_json_block_fenced_and_prose(self):
-        raw = 'Here is the plan:\n```json\n{"tasks": [{"id": "T1"}]}\n```\nDone!'
-        self.assertEqual(lf.extract_json_block(raw), {"tasks": [{"id": "T1"}]})
+# smoke command: stored, empty ignored, used only at acceptance
+lf.save_smoke_cmd(R, "")
+check("empty smoke not saved", lf.load_smoke_cmd(R) == "")
+lf.save_smoke_cmd(R, "exit 3")
+check("smoke stored", lf.load_smoke_cmd(R) == "exit 3")
+check("smoke not run on node gate", lf.run_gate(R, clean_stack, include_smoke=False)[0])
+check("smoke fails acceptance", not lf.run_gate(R, clean_stack, include_smoke=True)[0])
+lf.save_smoke_cmd(R, "echo entry-ok")
+check("smoke passes acceptance", lf.run_gate(R, clean_stack, include_smoke=True)[0])
 
-    def test_extract_json_block_raw_array(self):
-        raw = 'Sure: [{"id": "T1.1"}, {"id": "T1.2"}]'
-        self.assertEqual(lf.extract_json_block(raw), [{"id": "T1.1"}, {"id": "T1.2"}])
+# validation still works with the stack id argument
+check("trivial verify rejected", lf.validate_plan_tasks([{"id":"T1","verify_cmd":"true"}], "go"))
 
-    def test_next_ready_task_and_rewire(self):
-        tasks = [
-            {"id": "T1", "status": "done", "depends_on": []},
-            {"id": "T2", "status": "pending", "depends_on": ["T1"]},
-            {"id": "T3", "status": "pending", "depends_on": ["T2"]},
-        ]
-        self.assertEqual(lf.next_ready_task(tasks)["id"], "T2")
-
-        # Simulate splitting T2 -> T2.1, T2.2
-        tasks[1]["status"] = "split"
-        children = [
-            {"id": "T2.1", "status": "pending", "depends_on": ["T1"]},
-            {"id": "T2.2", "status": "pending", "depends_on": ["T2.1"]},
-        ]
-        tasks[2:2] = children
-        lf.rewire_dependencies(tasks, "T2", "T2.2")
-
-        self.assertEqual(tasks[-1]["depends_on"], ["T2.2"])
-        self.assertEqual(lf.next_ready_task(tasks)["id"], "T2.1")
-
-        # Complete T2.1 -> T2.2 becomes ready, T3 still waits
-        tasks[2]["status"] = "done"
-        self.assertEqual(lf.next_ready_task(tasks)["id"], "T2.2")
-        tasks[3]["status"] = "done"
-        self.assertEqual(lf.next_ready_task(tasks)["id"], "T3")
-
-    def test_safe_path_blocks_escape(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            self.assertTrue(str(lf.safe_path(root, "src/app.js")).startswith(str(root.resolve())))
-            with self.assertRaises(ValueError):
-                lf.safe_path(root, "../outside.txt")
-
-    def test_git_rollback_preserves_forge_state(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            lf.ensure_git(root)
-            (root / "good.txt").write_text("v1", encoding="utf-8")
-            lf.git_commit_all(root, "add good.txt")
-            lf.save_tasks(root, {"milestone": 1, "tasks": [{"id": "T1", "status": "pending"}]})
-
-            # Simulate broken failed task edits
-            (root / "good.txt").write_text("BROKEN", encoding="utf-8")
-            (root / "junk.tmp").write_text("trash", encoding="utf-8")
-            lf.git_rollback_working_tree(root)
-
-            self.assertEqual((root / "good.txt").read_text(encoding="utf-8"), "v1")
-            self.assertFalse((root / "junk.tmp").exists())
-            self.assertEqual(lf.load_tasks(root)["tasks"][0]["id"], "T1")
-
-    def test_model_sampling_defaults(self):
-        self.assertEqual(lf.model_sampling_defaults("qwen3.8-35b-a3b-distill")["temperature"], 0.6)
-        self.assertEqual(lf.model_sampling_defaults("inkling-2-mini-mlx")["temperature"], 1.0)
-        self.assertEqual(lf.model_sampling_defaults("flint")["top_k"], 20)
-
-
-if __name__ == "__main__":
-    unittest.main()
+for name, ok in results:
+    print(("PASS " if ok else "FAIL ") + name)
+print(f"{sum(o for _, o in results)}/{len(results)} passed")

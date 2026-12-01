@@ -82,6 +82,183 @@ WORKER_TOOLS = [
 ]
 
 
+# =========================
+# STACKS: per-technology rules for the Architect, and the project gate
+# =========================
+def _has(*names):
+    return lambda root: any((root / n).exists() for n in names)
+
+
+def _npm_test(root: pathlib.Path) -> bool:
+    p = root / "package.json"
+    if not p.exists():
+        return False
+    try:
+        script = json.loads(p.read_text(encoding="utf-8")).get("scripts", {}).get("test", "")
+    except (json.JSONDecodeError, AttributeError):
+        return False
+    return bool(script) and "no test specified" not in script
+
+
+def _python_tests(root: pathlib.Path) -> bool:
+    return (root / "tests").is_dir() or any(root.glob("test_*.py")) or any(root.glob("tests/test_*.py"))
+
+
+# Each stack: how to detect it, what the Architect must know about it, and the project gate.
+# gate: (command, condition). A command runs only when its condition holds, so a gate never
+# fails on a check the project has not set up yet. The first failing command fails the gate.
+STACKS = {
+    "node-ts": {
+        "markers": ["tsconfig.json"],
+        "keywords": r"\btypescript\b",
+        "rules": "TypeScript project. Keep one source language: .ts files only. Never create a .js file next to a .ts file. "
+                 "Run TypeScript with the project's own tooling (tsc or tsx). Servers export createServer() and call listen() only when run directly.",
+        "verify_example": "npx tsc --noEmit && npx tsx tests/store.test.ts",
+        "gate": [("npx tsc --noEmit", _has("tsconfig.json")), ("npm test --silent", _npm_test)],
+    },
+    "node": {
+        "markers": ["package.json"],
+        "keywords": r"\bnode(\.js)?\b",
+        "rules": "Node.js with CommonJS (.js). Verify with `node --check <file>` and `node --test <file>`. Never mix .ts files with plain node. "
+                 "Servers export createServer() and call listen() only when run directly (require.main === module).",
+        "verify_example": "node --check src/store.js && node --test tests/store.test.js",
+        "gate": [("npm test --silent", _npm_test)],
+    },
+    "rust": {
+        "markers": ["Cargo.toml"],
+        "keywords": r"\brust\b",
+        "rules": "Rust with Cargo. Verify with `cargo check` for compilation and `cargo test <name>` for behavior. "
+                 "Return Result for fallible functions, and never call unwrap() or expect() outside tests. Add a crate only when the task names it.",
+        "verify_example": "cargo check && cargo test store::",
+        "gate": [("cargo check", _has("Cargo.toml")), ("cargo test", _has("Cargo.toml"))],
+    },
+    "go": {
+        "markers": ["go.mod"],
+        "keywords": r"\bgolang\b",
+        "rules": "Go modules. Each package is one directory. Verify with `go vet ./...` and `go test ./<pkg>/...`. "
+                 "Exported identifiers start with an uppercase letter. Handle every error value, never discard one with _.",
+        "verify_example": "go vet ./... && go test ./store/...",
+        "gate": [("go vet ./...", _has("go.mod")), ("go test ./...", _has("go.mod"))],
+    },
+    "python": {
+        "markers": ["pyproject.toml", "requirements.txt", "setup.py"],
+        "keywords": r"\bpython\b",
+        "rules": "Python 3.11+. Verify with `python -m compileall -q <file>` and `python -m pytest -q <test file>`. "
+                 "Modules have no import-time side effects. Start servers only under if __name__ == '__main__'.",
+        "verify_example": "python -m compileall -q src/store.py && python -m pytest -q tests/test_store.py",
+        "gate": [
+            ("python -m compileall -q .", _has("pyproject.toml", "requirements.txt", "setup.py")),
+            ("python -m pytest -q; r=$?; [ $r -eq 0 ] || [ $r -eq 5 ]", _python_tests),  # pytest exit 5 = no tests collected
+        ],
+    },
+    "java": {
+        "markers": ["pom.xml"],
+        "keywords": r"\bjava\b",
+        "rules": "Java with Maven. Verify with `mvn -q -DskipTests compile` and `mvn -q test -Dtest=<Class>`. "
+                 "One public class per file, named after the file. Never swallow exceptions silently.",
+        "verify_example": "mvn -q -DskipTests compile && mvn -q test -Dtest=StoreTest",
+        "gate": [("mvn -q -DskipTests compile", _has("pom.xml")), ("mvn -q test", _has("pom.xml"))],
+    },
+    "generic": {
+        "markers": [],
+        "keywords": None,
+        "rules": "Use the standard toolchain of the language named in the idea. Every verify_cmd must call that toolchain's compile or test command. "
+                 "Never use a verify_cmd that only echoes text or returns true.",
+        "verify_example": "the language's own compile or test command",
+        "gate": [],
+    },
+}
+
+
+def stack_path(root: pathlib.Path) -> pathlib.Path:
+    return forge_dir(root) / "stack.json"
+
+
+def detect_stack_id(root: pathlib.Path, idea_text: str = "") -> str:
+    """Marker files win. Otherwise the first-named language in the idea wins. Otherwise generic."""
+    for sid, s in STACKS.items():
+        if any((root / m).exists() for m in s["markers"]):
+            return sid
+    best = None
+    for sid, s in STACKS.items():
+        if not s["keywords"]:
+            continue
+        m = re.search(s["keywords"], idea_text or "", re.IGNORECASE)
+        if m and (best is None or m.start() < best[1]):
+            best = (sid, m.start())
+    return best[0] if best else "generic"
+
+
+def resolve_stack(root: pathlib.Path, idea_text: str = "", override: str | None = None) -> dict:
+    """Precedence: --stack flag, then the saved .forge/stack.json, then detection."""
+    if override:
+        sid = override
+    elif stack_path(root).exists():
+        sid = json.loads(stack_path(root).read_text(encoding="utf-8")).get("stack", "generic")
+    else:
+        sid = detect_stack_id(root, idea_text)
+    if sid not in STACKS:
+        raise SystemExit(f"[forge] unknown stack '{sid}'. Options: {', '.join(STACKS)}")
+    return {"id": sid, **STACKS[sid]}
+
+
+def save_stack(root: pathlib.Path, sid: str):
+    stack_path(root).write_text(json.dumps({"stack": sid}, indent=2) + "\n", encoding="utf-8")
+
+
+# Output that means a check did not really run, even when the exit code is 0.
+# A test runner that skips everything, or a check that could not reach its target, must not count as a pass.
+FAKE_PASS_PATTERNS = re.compile(
+    r"(?i)server not reachable|\b\d+ skipped\b|\bskipped:|\bno tests? (found|ran|collected)\b|"
+    r"\b0 tests? (run|ran|executed)\b|\bstructure verified\b|\btodo\b test|\bpending\b test"
+)
+
+
+def find_fake_pass(output: str) -> str | None:
+    m = FAKE_PASS_PATTERNS.search(output or "")
+    return m.group(0) if m else None
+
+
+def gate_file(root: pathlib.Path) -> pathlib.Path:
+    return forge_dir(root) / "gate.json"
+
+
+def save_smoke_cmd(root: pathlib.Path, cmd: str):
+    """The Architect's smoke command is stored per project. It is optional and empty when no entry point applies."""
+    cmd = (cmd or "").strip()
+    if cmd:
+        gate_file(root).write_text(json.dumps({"smoke_cmd": cmd}, indent=2) + "\n", encoding="utf-8")
+
+
+def load_smoke_cmd(root: pathlib.Path) -> str:
+    p = gate_file(root)
+    if not p.exists():
+        return ""
+    try:
+        return str(json.loads(p.read_text(encoding="utf-8")).get("smoke_cmd", ""))
+    except json.JSONDecodeError:
+        return ""
+
+
+def run_gate(root: pathlib.Path, stack: dict, include_smoke: bool = False) -> tuple[bool, str]:
+    """Project-wide check. Runs after every passing node (stack gate only) and once at acceptance (stack gate + smoke)."""
+    commands = [(cmd, cond) for cmd, cond in stack["gate"]]
+    smoke = load_smoke_cmd(root) if include_smoke else ""
+    if smoke:
+        commands.append((smoke, lambda _root: True))
+    for cmd, cond in commands:
+        if not cond(root):
+            continue
+        rc, out, err = run_sh(cmd, root, timeout=600)
+        combined = (out or "") + (err or "")
+        if rc != 0:
+            return False, f"$ {cmd}\n" + combined[-1500:]
+        fake = find_fake_pass(combined)
+        if fake:
+            return False, f"$ {cmd}\nexit 0, but the output shows a check that did not really run: '{fake}'\n" + combined[-800:]
+    return True, ""
+
+
 def utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -107,8 +284,20 @@ def append_progress(root: pathlib.Path, line: str):
 
 
 def run_sh(cmd: str, cwd: pathlib.Path, timeout: int = 120):
-    res = subprocess.run(cmd, shell=True, cwd=str(cwd), capture_output=True, text=True, timeout=timeout)
-    return res.returncode, res.stdout, res.stderr
+    """Run a shell command in its own process group. On timeout, kill the whole group so
+    servers started by a verify command do not keep ports bound for the next node."""
+    proc = subprocess.Popen(cmd, shell=True, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode, out, err
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, 9)
+        except ProcessLookupError:
+            pass
+        out, err = proc.communicate()
+        return 124, out or "", f"{err or ''}\nTIMEOUT: command exceeded {timeout}s and was killed"
 
 
 def ensure_git(root: pathlib.Path):
@@ -187,7 +376,7 @@ def extract_json_block(text: str):
     candidates.append(text.strip())
     for c in candidates:
         try:
-            return json.loads(c)
+            return json.loads(c, strict=False)
         except Exception:
             pass
     # Fallback: find first { ... } or [ ... ]
@@ -196,7 +385,7 @@ def extract_json_block(text: str):
         j = text.rfind(close_ch)
         if i != -1 and j != -1 and j > i:
             try:
-                return json.loads(text[i : j + 1])
+                return json.loads(text[i : j + 1], strict=False)
             except Exception:
                 pass
     raise ValueError(f"Could not parse JSON from model response: {text[:300]!r}")
@@ -272,6 +461,97 @@ def next_ready_task(tasks: list[dict]) -> dict | None:
     return None
 
 
+BROKEN_VERIFY_PATTERNS = re.compile(
+    r"ReferenceError|SyntaxError|Unexpected (token|identifier)|is not defined|Cannot find module|MODULE_NOT_FOUND"
+)
+
+
+def is_verify_broken(err: str) -> bool:
+    """True when the verify command itself is broken (bad JS, bad require path), not the worker's code.
+    Such nodes need a verify repair, not another worker attempt or a split."""
+    return bool(BROKEN_VERIFY_PATTERNS.search(err or ""))
+
+
+def validate_plan_tasks(tasks: list[dict], stack_id: str = "generic") -> list[str]:
+    """Static checks on the Architect output. Returns human-readable issues to feed back for a retry.
+    Generic checks run for every stack. Node-specific checks run only for node stacks."""
+    issues = []
+    for t in tasks:
+        vc = (t.get("verify_cmd") or "").strip()
+        if vc in ("", "true", ":"):
+            issues.append(f"{t['id']}: verify_cmd is empty or trivial. It must call the toolchain's real check.")
+        if stack_id == "node" and re.search(r"\.ts\b", vc) and "tsx" not in vc:
+            issues.append(f"{t['id']}: verify_cmd requires a .ts file with plain node. Use the .js path only.")
+        if stack_id.startswith("node") and "node -e" in vc and re.search(r"\b0x[0-9A-Fa-f]+\s*,\s*[A-Za-z_]\w*\b", vc):
+            issues.append(f"{t['id']}: verify_cmd has a bare identifier inside a byte array. Use hex literals only.")
+        if stack_id.startswith("node") and re.search(r"Buffer\.from\(\[[^\]]*['\"]", vc):
+            issues.append(f"{t['id']}: verify_cmd puts strings inside a byte array. Use numeric bytes only.")
+    return issues
+
+
+def _parse_json_obj(text: str) -> dict:
+    obj = extract_json_block(text)
+    if not isinstance(obj, dict):
+        raise ValueError("expected a JSON object")
+    return obj
+
+
+def owned_snippets(root: pathlib.Path, task: dict, limit: int = 3000) -> str:
+    parts = []
+    for rel in task.get("files_owned") or []:
+        p = root / rel
+        if p.is_file():
+            parts.append(f"--- {rel} (current) ---\n{p.read_text(encoding='utf-8', errors='ignore')[:limit]}")
+    return "\n\n".join(parts) or "(no owned files exist yet)"
+
+
+def repair_verify(root: pathlib.Path, api_url: str, model: str, task: dict, err: str) -> str:
+    """Ask the Architect for a corrected verify_cmd only. Returns the new command."""
+    contract = (forge_dir(root) / "CONTRACT.md").read_text(encoding="utf-8")
+    files = "\n".join(list_project_files(root))
+    stack = resolve_stack(root)
+    sys_prompt = (
+        "You repair a broken verification command. The worker's code may be fine; the verify command is wrong.\n"
+        'Output ONLY a JSON object: {"verify_cmd": "..."}.\n'
+        f"Stack: {stack['id']}. {stack['rules']} "
+        "The command must exit 0 on success and terminate (no servers left running)."
+    )
+    user_prompt = (
+        f"Shared Contract:\n{contract[:3000]}\n\nProject files:\n{files[:2000]}\n\n"
+        f"Task [{task['id']}]: {task['title']}\n{task['description'][:1500]}\n\n"
+        f"Current code of owned files (use the real export shapes, do not guess):\n{owned_snippets(root, task)}\n\n"
+        f"Broken verify_cmd:\n{task['verify_cmd']}\n\nIts error:\n{err[:1500]}\n\nReturn ONLY the JSON object."
+    )
+    msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}], max_tokens=2048)
+    new_cmd = _parse_json_obj(msg.get("content") or "").get("verify_cmd", "")
+    if not new_cmd.strip():
+        raise ValueError("repair returned empty verify_cmd")
+    return new_cmd.strip()
+
+
+def rewrite_task(root: pathlib.Path, api_url: str, model: str, task: dict, err: str) -> dict:
+    """Last ladder step before BLOCKED: the Architect rewrites description and verify_cmd together."""
+    contract = (forge_dir(root) / "CONTRACT.md").read_text(encoding="utf-8")
+    files = "\n".join(list_project_files(root))
+    stack = resolve_stack(root)
+    sys_prompt = (
+        "You rewrite a task that keeps failing. Make the description concrete and small, and make the verify_cmd "
+        f"a fast, valid, terminating check for stack {stack['id']}. {stack['rules']} Keep the same files_owned.\n"
+        'Output ONLY a JSON object: {"description": "...", "verify_cmd": "..."}.'
+    )
+    user_prompt = (
+        f"Shared Contract:\n{contract[:3000]}\n\nProject files:\n{files[:2000]}\n\n"
+        f"Task [{task['id']}]: {task['title']}\n{task['description'][:1500]}\n\n"
+        f"Current code of owned files (use the real export shapes, do not guess):\n{owned_snippets(root, task)}\n\n"
+        f"Current verify_cmd:\n{task['verify_cmd']}\n\nLast error:\n{err[:2000]}\n\nReturn ONLY the JSON object."
+    )
+    msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}], max_tokens=4096)
+    obj = _parse_json_obj(msg.get("content") or "")
+    if not obj.get("description") or not obj.get("verify_cmd"):
+        raise ValueError("rewrite missing description or verify_cmd")
+    return obj
+
+
 def rewire_dependencies(tasks: list[dict], parent_id: str, last_child_id: str):
     """Any task depending on a split parent now depends on its final child node."""
     for t in tasks:
@@ -283,10 +563,13 @@ def rewire_dependencies(tasks: list[dict], parent_id: str, last_child_id: str):
 # =========================
 # PHASE 1: ARCHITECT (PLAN)
 # =========================
-def run_plan(root: pathlib.Path, api_url: str, model: str, idea_text: str):
+def run_plan(root: pathlib.Path, api_url: str, model: str, idea_text: str, stack_override: str | None = None):
     ensure_git(root)
     fdir = forge_dir(root)
     (fdir / "IDEA.md").write_text(idea_text, encoding="utf-8")
+    stack = resolve_stack(root, idea_text, stack_override)
+    save_stack(root, stack["id"])
+    print(f"[forge:plan] Stack: {stack['id']}", flush=True)
 
     existing_files = list_project_files(root)
     sys_prompt = (
@@ -295,6 +578,8 @@ def run_plan(root: pathlib.Path, api_url: str, model: str, idea_text: str):
         "Output ONLY a single valid JSON object with keys:\n"
         '  "spec_md": string (clear architecture & feature specification),\n'
         '  "contract_md": string (exact shared API routes, JSON payloads, status enums, exported functions, file paths),\n'
+        '  "smoke_cmd": string (optional). One shell command that starts the product the way a user would, calls one real entry point, '
+        'prints the result, and exits. Use "" when the project has no runnable entry point yet.\n'
         '  "tasks": array of 4 to 10 ATOMIC, sequentially ordered tasks. Each task MUST have:\n'
         '    - "id": "T1", "T2", ...\n'
         '    - "title": short imperative title\n'
@@ -302,11 +587,10 @@ def run_plan(root: pathlib.Path, api_url: str, model: str, idea_text: str):
         '    - "depends_on": list of prior task IDs\n'
         '    - "files_owned": list of relative file paths this task creates/edits\n'
         '    - "verify_cmd": a fast, deterministic shell command executed directly in the project root returning exit 0 ONLY if this task works '
-        '(e.g. "node --check src/store.js && node --test tests/store.test.js"). NEVER use `cd /tmp && cp ...` or commands that hang/listen forever.\n'
+        f'(e.g. "{stack["verify_example"]}"). NEVER use `cd /tmp && cp ...` or commands that hang/listen forever.\n'
         "CRITICAL RULES:\n"
         "- Prefer zero external dependencies or standard toolchains already installed.\n"
-        "- NEVER mix TypeScript (.ts) files with plain `node -e \"require(...)\"`! Use pure Node.js CommonJS (.js) unless `tsx` is installed and used in every verify_cmd.\n"
-        "- Servers MUST export createServer() and only call listen() when executed directly (require.main === module).\n"
+        f"- Stack rules ({stack['id']}): {stack['rules']}\n"
         "- Keep each task small enough for a focused local coding worker with a fresh 4K-token context."
     )
     user_prompt = (
@@ -316,15 +600,15 @@ def run_plan(root: pathlib.Path, api_url: str, model: str, idea_text: str):
     )
 
     print(f"[forge:plan] Calling Architect ({model})...", flush=True)
-    msg, _, usage, dt = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}], max_tokens=8192)
-    plan = extract_json_block(msg.get("content") or "")
-
-    (fdir / "SPEC.md").write_text(plan["spec_md"], encoding="utf-8")
-    (fdir / "CONTRACT.md").write_text(plan["contract_md"], encoding="utf-8")
-
-    tasks = []
-    for raw in plan.get("tasks", []):
-        tasks.append({
+    usage, dt = {}, 0.0
+    tasks, issues = [], []
+    for plan_try in range(1, 4):
+        prompt = user_prompt
+        if issues:
+            prompt += "\n\nYour previous plan had these verify_cmd problems, fix them all:\n- " + "\n- ".join(issues)
+        msg, _, usage, dt = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": prompt}], max_tokens=8192)
+        plan = extract_json_block(msg.get("content") or "")
+        tasks = [{
             "id": raw["id"],
             "title": raw["title"],
             "description": raw["description"],
@@ -334,10 +618,18 @@ def run_plan(root: pathlib.Path, api_url: str, model: str, idea_text: str):
             "depth": 0,
             "status": "pending",
             "attempts": 0,
-            "max_attempts": 2,
-        })
+            "max_attempts": 3,
+        } for raw in plan.get("tasks", [])]
+        issues = validate_plan_tasks(tasks, stack["id"])
+        if not issues:
+            break
+        append_progress(root, f"Plan try {plan_try} rejected by static checks: {'; '.join(issues)[:300]}")
+
+    (fdir / "SPEC.md").write_text(plan["spec_md"], encoding="utf-8")
+    (fdir / "CONTRACT.md").write_text(plan["contract_md"], encoding="utf-8")
 
     save_tasks(root, {"milestone": 1, "tasks": tasks})
+    save_smoke_cmd(root, plan.get("smoke_cmd", ""))
     log_event(root, "plan_created", {"model": model, "dt_s": dt, "task_count": len(tasks), "usage": usage})
     append_progress(root, f"Architect ({model}) created plan with {len(tasks)} atomic tasks in {dt}s.")
     git_commit_all(root, f"forge(plan): SPEC, CONTRACT, and {len(tasks)}-task DAG")
@@ -386,7 +678,7 @@ def split_task_recursively(root: pathlib.Path, api_url: str, model: str, task: d
             "depth": task["depth"] + 1,
             "status": "pending",
             "attempts": 0,
-            "max_attempts": 2,
+            "max_attempts": 3,
         })
         prev_id = cid
 
@@ -462,7 +754,15 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
     rc, out, err = run_sh(task["verify_cmd"], root, timeout=120)
     combined = (out + "\n" + err).strip()
     passed = rc == 0
+    fake = find_fake_pass(combined) if passed else None
+    if fake:
+        passed = False
+        combined += f"\n[forge] verify exited 0 but shows a check that did not really run: '{fake}'. A pass needs real checks."
     print(f"  [verify:{task['id']}] cmd=`{task['verify_cmd']}` -> {'PASS' if passed else f'FAIL (exit={rc})'}", flush=True)
+    if not passed:
+        # Surface the real error in the run log so failures can be diagnosed without re-running by hand.
+        tail = "\n".join(combined.splitlines()[-6:])
+        print(f"  [verify:{task['id']}] last output:\n{tail}", flush=True)
     return passed, combined
 
 
@@ -511,7 +811,7 @@ def expand_next_milestone(root: pathlib.Path, api_url: str, model: str, mileston
             "depth": 0,
             "status": "pending",
             "attempts": 0,
-            "max_attempts": 2,
+            "max_attempts": 3,
         })
     log_event(root, "milestone_expanded", {"milestone": milestone_num, "count": len(new_tasks), "dt_s": dt})
     append_progress(root, f"Milestone {milestone_num} added {len(new_tasks)} tasks: {res.get('rationale','')[:160]}")
@@ -535,23 +835,31 @@ def acquire_lock(root: pathlib.Path):
     return f
 
 
-def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_model: str, max_hours: float, max_depth: int, continuous: bool, unblock: bool = False):
+def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_model: str, max_hours: float, max_depth: int, continuous: bool, unblock: bool = False, stack_override: str | None = None):
     ensure_git(root)
+    stack = resolve_stack(root, override=stack_override)
     lock_handle = acquire_lock(root)
     try:
         # Crash recovery: reset any stale in_progress nodes (and optionally blocked nodes)
         state = load_tasks(root)
         recovered = []
+        was_in_progress = False
         for t in state.get("tasks", []):
             if t.get("status") == "in_progress":
                 t["status"] = "pending"
                 recovered.append(t["id"])
+                was_in_progress = True
             elif unblock and t.get("status") == "blocked":
                 t["status"] = "pending"
                 t["attempts"] = 0
+                t["verify_repaired"] = False
+                t["rewritten"] = False
                 t.pop("last_error", None)
                 recovered.append(f"{t['id']}(unblocked)")
         if recovered:
+            # A node that was in_progress when the process died may have left partial edits. Drop them.
+            if was_in_progress:
+                git_rollback_working_tree(root)
             save_tasks(root, state)
             append_progress(root, f"Startup recovery reset nodes to pending: {', '.join(recovered)}")
             print(f"[forge] Recovered nodes to pending: {', '.join(recovered)}", flush=True)
@@ -581,18 +889,49 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 break
 
             print(f"\n[forge] >>> Starting {task['id']} (depth={task['depth']}): {task['title']}", flush=True)
+            # Pre-flight: a verify_cmd that fails the static checks gets repaired before any worker turn is spent.
+            issues = validate_plan_tasks([task], stack["id"])
+            if issues and not task.get("verify_repaired"):
+                try:
+                    task["verify_cmd"] = repair_verify(root, api_url, architect_model, task, "; ".join(issues))
+                    task["verify_repaired"] = True
+                    log_event(root, "verify_repaired", {"id": task["id"], "reason": "preflight"})
+                    append_progress(root, f"Pre-flight repaired verify_cmd of `{task['id']}`: {'; '.join(issues)[:200]}")
+                except Exception as e:
+                    print(f"[forge] pre-flight verify repair failed for {task['id']}: {e}", flush=True)
             task["status"] = "in_progress"
             save_tasks(root, state)
+            log_event(root, "task_started", {"id": task["id"], "depth": task["depth"], "title": task["title"][:120]})
 
-            passed = False
-            last_err = ""
-            while task["attempts"] < task.get("max_attempts", 2) and time.time() < deadline:
+            passed, last_err = False, ""
+            while task["attempts"] < task.get("max_attempts", 3) and time.time() < deadline:
                 task["attempts"] += 1
                 save_tasks(root, state)
                 passed, last_err = execute_worker_node(root, api_url, worker_model, task, prior_error=last_err)
                 if passed:
+                    # The node passed its own verify. The project gate checks that it did not break the rest.
+                    gate_ok, gate_out = run_gate(root, stack)
+                    if not gate_ok:
+                        passed, last_err = False, f"PROJECT GATE FAILED ({stack['id']}):\n{gate_out}"
+                        log_event(root, "gate_failed", {"id": task["id"], "stack": stack["id"]})
+                        print(f"[forge] {task['id']} passed its verify but the project gate failed.", flush=True)
+                if passed:
                     break
                 print(f"[forge] {task['id']} attempt {task['attempts']} failed verification.", flush=True)
+                # Self-heal: a broken verify_cmd is fixed once by the Architect. It is not the worker's fault.
+                if is_verify_broken(last_err) and not task.get("verify_repaired"):
+                    try:
+                        new_cmd = repair_verify(root, api_url, architect_model, task, last_err)
+                        task["verify_cmd"] = new_cmd
+                        task["verify_repaired"] = True
+                        task["attempts"] = max(0, task["attempts"] - 1)  # the repair does not cost a worker attempt
+                        log_event(root, "verify_repaired", {"id": task["id"]})
+                        append_progress(root, f"Repaired verify_cmd of `{task['id']}`.")
+                        print(f"[forge] Repaired verify_cmd of {task['id']}, retrying.", flush=True)
+                        save_tasks(root, state)
+                        continue
+                    except Exception as e:
+                        print(f"[forge] verify repair failed for {task['id']}: {e}", flush=True)
 
             if passed:
                 task["status"] = "done"
@@ -614,11 +953,36 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                             continue
                     except Exception as e:
                         print(f"[forge] Split failed for {task['id']}: {e}", flush=True)
+                # Last rung before BLOCKED: rewrite description and verify once, with a fresh attempt budget.
+                if not task.get("rewritten"):
+                    try:
+                        obj = rewrite_task(root, api_url, architect_model, task, last_err)
+                        task["description"] = obj["description"]
+                        task["verify_cmd"] = obj["verify_cmd"]
+                        task["rewritten"] = True
+                        task["verify_repaired"] = False
+                        task["attempts"] = 0
+                        task["status"] = "pending"  # next_ready_task only picks pending nodes
+                        log_event(root, "task_rewritten", {"id": task["id"], "depth": task["depth"]})
+                        append_progress(root, f"Rewrote `{task['id']}` (description and verify_cmd) after depth-limit failure.")
+                        save_tasks(root, state)
+                        continue
+                    except Exception as e:
+                        print(f"[forge] rewrite failed for {task['id']}: {e}", flush=True)
                 task["status"] = "blocked"
                 task["last_error"] = last_err[:1500]
                 save_tasks(root, state)
                 log_event(root, "task_blocked", {"id": task["id"], "depth": task["depth"]})
                 append_progress(root, f"BLOCKED `{task['id']}` at depth {task['depth']}.")
+
+        # Acceptance: once nothing is left, run the whole project gate. Report the result; do not hide a failure.
+        if not any(t.get("status") in ("pending", "blocked", "in_progress") for t in load_tasks(root)["tasks"]):
+            acc_ok, acc_out = run_gate(root, stack, include_smoke=True)
+            log_event(root, "acceptance", {"ok": acc_ok, "stack": stack["id"]})
+            append_progress(root, f"ACCEPTANCE {'PASS' if acc_ok else 'FAIL'} ({stack['id']})" + ("" if acc_ok else f": {acc_out[:300]}"))
+            print(f"[forge] Acceptance ({stack['id']}): {'PASS' if acc_ok else 'FAIL'}", flush=True)
+            if not acc_ok:
+                print(acc_out, flush=True)
 
         elapsed_m = round((time.time() - t_start) / 60.0, 2)
         print(f"\n[forge] Run finished in {elapsed_m} min.", flush=True)
@@ -653,6 +1017,7 @@ def main():
     p_plan.add_argument("--idea", help="Inline idea text or path to a markdown/text file", required=True)
     p_plan.add_argument("--api-url", default=DEFAULT_API)
     p_plan.add_argument("--model", default=DEFAULT_MODEL)
+    p_plan.add_argument("--stack", choices=list(STACKS), help="Technology. Default: detected from project files or the idea text")
 
     p_run = sub.add_parser("run", help="Execute the recursive Ralph Loop autonomously")
     p_run.add_argument("--dir", default=".")
@@ -664,6 +1029,7 @@ def main():
     p_run.add_argument("--continuous", action="store_true", help="Keep expanding milestones until time budget expires or COMPLETE")
     p_run.add_argument("--prevent-sleep", action="store_true", help="Re-exec under macOS caffeinate -i to prevent sleep")
     p_run.add_argument("--unblock", action="store_true", help="Reset blocked nodes back to pending on startup")
+    p_run.add_argument("--stack", choices=list(STACKS), help="Override the saved stack for this run")
 
     p_st = sub.add_parser("status", help="Show DAG status and progress")
     p_st.add_argument("--dir", default=".")
@@ -675,12 +1041,12 @@ def main():
     if args.cmd == "plan":
         idea_path = pathlib.Path(args.idea)
         idea_text = idea_path.read_text(encoding="utf-8") if idea_path.exists() and idea_path.is_file() else args.idea
-        run_plan(root, args.api_url, args.model, idea_text)
+        run_plan(root, args.api_url, args.model, idea_text, stack_override=args.stack)
     elif args.cmd == "run":
         if args.prevent_sleep and shutil.which("caffeinate") and not os.environ.get("FORGE_CAFFEINATED"):
             env = {**os.environ, "FORGE_CAFFEINATED": "1"}
             os.execvpe("caffeinate", ["caffeinate", "-i", sys.executable, *sys.argv], env)
-        run_loop(root, args.api_url, args.architect_model, args.worker_model, args.hours, args.max_depth, args.continuous, unblock=args.unblock)
+        run_loop(root, args.api_url, args.architect_model, args.worker_model, args.hours, args.max_depth, args.continuous, unblock=args.unblock, stack_override=args.stack)
     elif args.cmd == "status":
         print_status(root)
 
