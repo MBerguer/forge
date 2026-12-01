@@ -118,6 +118,9 @@ header{display:flex;align-items:center;gap:16px;height:58px;flex:none;border-bot
 .live{display:inline-flex;align-items:center;gap:8px;font-size:10.5px;letter-spacing:.18em;text-transform:uppercase;color:var(--ok)}
 .live i{width:6px;height:6px;border-radius:50%;background:var(--ok);box-shadow:0 0 10px var(--ok);animation:pulse 1.6s infinite}
 .live.stale{color:var(--bad)} .live.stale i{background:var(--bad);box-shadow:0 0 10px var(--bad);animation:none}
+.live.fin{color:var(--fg)} .live.fin i{background:var(--fg);box-shadow:none;animation:none}
+.live.stop{color:var(--run)} .live.stop i{background:var(--run);box-shadow:none;animation:none}
+.tiles.idle .tile.llm .v{opacity:.4}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
 .grow{flex:1}
 .banner{display:none;border:1px solid var(--bad);color:#ff8a8d;padding:6px 12px;font-size:12px;margin:8px 0 0}
@@ -370,7 +373,9 @@ function renderHero(s,m,H){
   const hd=H.map(p=>p.done), hp=H.map(p=>p.pending);
   const stats=[
     {k:'Hojas', v:`${s.done}<small>/${s.total_leaves}</small>`, sub:`${s.pct}% · bloqueadas ${c.blocked||0}`, series:hd, color:C.white, fmt:v=>`${v}`},
-    {k:'ETA restante', v: e.eta_seconds!=null? fmtDur(e.eta_seconds):'–', sub: e.eta_seconds!=null? `hasta ${fmtDur(e.eta_high_seconds)}`:'esperando nodos', series:hp, color:C.blue, fmt:v=>`${v}`},
+    (s.run_state==='finished'
+      ? {k:'Run', v:'listo', sub:`terminó en ${f(s.run.finished_min,1)} min`, series:hp, color:C.blue, fmt:v=>`${v}`}
+      : {k:'ETA restante', v: e.eta_seconds!=null? fmtDur(e.eta_seconds):'–', sub: e.eta_seconds!=null? `hasta ${fmtDur(e.eta_high_seconds)}`: (s.run_state==='stopped'?'run detenido':'esperando nodos'), series:hp, color:C.blue, fmt:v=>`${v}`}),
     {k:'Nodos / hora', v:f(tp.nodes_per_hour,1), sub:`${tp.done_last_hour} en la última hora`, series:hd, color:C.teal, fmt:v=>f(v,1)},
     {k:'Verify pasa', v: vr==null?'–':`${Math.round(vr)}<small>%</small>`, sub:`${m.series.verify.length} corridas`, series:vSeries.length>1?vSeries:[0,0], color:C.ok, fmt:v=>`${Math.round(v)}%`},
     {k:'Nodo promedio', v: fmtDur(tp.avg_node_seconds_recent5), sub:'últimos 5 nodos', series:m.timeline.filter(b=>b.status==='done').map(b=>b.seconds), color:C.amber, fmt:v=>fmtDur(v)},
@@ -542,13 +547,14 @@ function render(j){
     {k:'CPU forge', series:sv('forge_cpu'), color:C.white, unit:'%', dec:1, fmt:v=>f(v,1)+'<small>%</small>'},
     {k:'RAM llama', series:H.map(p=>p.llama_rss/1024), color:C.blue, unit:' GB', dec:2, fmt:v=>f(v,1)+'<small>GB</small>'},
     {k:'Memoria sistema', series:sv('mem_used'), color:C.teal, unit:' GB', dec:1, fmt:v=>f(v,1)+'<small>GB</small>'},
-    {k:'Latencia turno', series:m.series.turn_dt, color:C.amber, unit:' s', dec:1, fmt:v=>f(v,1)+'<small>s</small>'},
-    {k:'Velocidad', series:m.series.tok_s, color:C.teal, unit:' tok/s', dec:1, fmt:v=>f(v,0)+'<small>tok/s</small>'},
-    {k:'Contexto', series:m.series.prompt_tok, color:C.rose, unit:' tok', dec:0, fmt:v=>f(v/1000,1)+'<small>k tok</small>'},
+    {k:'Latencia turno', llm:1, series:m.series.turn_dt, color:C.amber, unit:' s', dec:1, fmt:v=>f(v,1)+'<small>s</small>'},
+    {k:'Velocidad', llm:1, series:m.series.tok_s, color:C.teal, unit:' tok/s', dec:1, fmt:v=>f(v,0)+'<small>tok/s</small>'},
+    {k:'Contexto', llm:1, series:m.series.prompt_tok, color:C.rose, unit:' tok', dec:0, fmt:v=>f(v/1000,1)+'<small>k tok</small>'},
   ];
   const host=$('tiles');
+  host.classList.toggle('idle', s.run_state!=='running');
   if(!host.dataset.built){
-    host.innerHTML=tiles.map((t,i)=>`<div class="tile" id="tl${i}"><div class="k">${t.k}</div><div class="v" data-val></div><div class="s" data-sub></div></div>`).join('');
+    host.innerHTML=tiles.map((t,i)=>`<div class="tile${t.llm?' llm':''}" id="tl${i}"><div class="k">${t.k}</div><div class="v" data-val></div><div class="s" data-sub></div></div>`).join('');
     host.dataset.built='1';
   }
   tiles.forEach((t,i)=>{
@@ -557,7 +563,8 @@ function render(j){
     const valEl=el.querySelector('[data-val]');
     if(!valEl.dataset.hover) valEl.innerHTML= last==null? '–' : t.fmt(last);
     const sub=el.querySelector('[data-sub]');
-    if(!sub.dataset.hover){ const mn=t.series.length?Math.min(...t.series):null, mx=t.series.length?Math.max(...t.series):null; sub.textContent= last==null?'sin datos': `mín ${f(mn,t.dec)} · máx ${f(mx,t.dec)}`; }
+    if(!sub.dataset.hover){ const mn=t.series.length?Math.min(...t.series):null, mx=t.series.length?Math.max(...t.series):null;
+      sub.textContent= last==null?'sin datos': (t.llm && s.run_state!=='running' ? `último turno del run · máx ${f(mx,t.dec)}` : `mín ${f(mn,t.dec)} · máx ${f(mx,t.dec)}`); }
     ghost(el, t.series, t.color, t.fmt);
   });
 }
@@ -567,7 +574,12 @@ async function tick(){
   try{
     const r=await fetch('/api/state',{cache:'no-store'});
     const j=await r.json();
-    $('live').classList.remove('stale'); $('livetxt').textContent='en vivo';
+    const st=j.snap&&j.snap.run_state, L=$('live');
+    L.classList.remove('stale','fin','stop');
+    if(st==='finished'){ L.classList.add('fin'); $('livetxt').textContent=`run terminado · ${f(j.snap.run.finished_min,1)} min`; }
+    else if(st==='stopped'){ L.classList.add('stop'); $('livetxt').textContent='run detenido'; }
+    else if(st==='idle'){ L.classList.add('fin'); $('livetxt').textContent='sin run'; }
+    else $('livetxt').textContent='en vivo';
     lastState=j; render(j);
   }catch(e){
     $('live').classList.add('stale'); $('livetxt').textContent='sin conexión';

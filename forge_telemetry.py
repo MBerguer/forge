@@ -96,6 +96,12 @@ def parse_run_log(path: pathlib.Path | None) -> dict:
                 stats["verify_pass"] += 1
             else:
                 stats["verify_fail"] += 1
+    for line in reversed(lines[-40:]):
+        m = re.search(r"Run finished in ([\d.]+) min", line)
+        if m:
+            stats["finished_min"] = float(m.group(1))
+            break
+    stats["accepted"] = any("completed and accepted" in l for l in lines[-40:])
     stats["last_lines"] = [l for l in lines if l.strip()][-6:]
     stats["log_name"] = path.name
     stats["log_mtime"] = dt.datetime.fromtimestamp(path.stat().st_mtime).strftime("%H:%M:%S")
@@ -176,6 +182,9 @@ def build_snapshot(root: pathlib.Path) -> dict:
         "recent_done": len(done_events),
         "run": run,
         "forge_proc": forge,
+        # running: forge alive. finished: log has the closing line. stopped: no process and no closing line.
+        "run_state": ("running" if forge else "finished" if run.get("finished_min") is not None
+                      else "stopped" if run.get("turns") else "idle"),
         "llama_proc": llama,
         "system": system_stats(),
     }

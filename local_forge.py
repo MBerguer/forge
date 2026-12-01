@@ -89,19 +89,8 @@ def _has(*names):
     return lambda root: any((root / n).exists() for n in names)
 
 
-def _npm_test(root: pathlib.Path) -> bool:
-    p = root / "package.json"
-    if not p.exists():
-        return False
-    try:
-        script = json.loads(p.read_text(encoding="utf-8")).get("scripts", {}).get("test", "")
-    except (json.JSONDecodeError, AttributeError):
-        return False
-    return bool(script) and "no test specified" not in script
-
-
-def _node_tests_without_script(root: pathlib.Path) -> bool:
-    return (root / "tests").is_dir() and not _npm_test(root)
+def _test_dirs(root: pathlib.Path) -> bool:
+    return (root / "tests").is_dir() or (root / "test").is_dir()
 
 
 def _python_tests(root: pathlib.Path) -> bool:
@@ -109,6 +98,8 @@ def _python_tests(root: pathlib.Path) -> bool:
 
 
 # Each stack: how to detect it, what the Architect must know about it, and the project gate.
+# The gate discovers every test file with the toolchain itself and runs them one file at a time. It never calls a
+# project script (npm test, make test): the worker writes those scripts, and a stale one hides the real suite.
 # gate: (command, condition). A command runs only when its condition holds, so a gate never
 # fails on a check the project has not set up yet. The first failing command fails the gate.
 STACKS = {
@@ -118,7 +109,7 @@ STACKS = {
         "rules": "TypeScript project. Keep one source language: .ts files only. Never create a .js file next to a .ts file. "
                  "Run TypeScript with the project's own tooling (tsc or tsx). Servers export createServer() and call listen() only when run directly.",
         "verify_example": "npx tsc --noEmit && npx tsx tests/store.test.ts",
-        "gate": [("npx tsc --noEmit", _has("tsconfig.json")), ("npm test --silent", _npm_test)],
+        "gate": [("npx tsc --noEmit", _has("tsconfig.json")), ("npx tsx --test --test-concurrency=1", _test_dirs)],
         "test_runner": r"npm (run )?test|npx (tsx|vitest|jest)\b|node --test",
     },
     "node": {
@@ -127,7 +118,7 @@ STACKS = {
         "rules": "Node.js with CommonJS (.js). Verify with `node --check <file>` and `node --test <file>`. Never mix .ts files with plain node. "
                  "Servers export createServer() and call listen() only when run directly (require.main === module).",
         "verify_example": "node --check src/store.js && node --test tests/store.test.js",
-        "gate": [("npm test --silent", _npm_test), ("node --test", _node_tests_without_script)],
+        "gate": [("node --test --test-concurrency=1", _test_dirs)],
         "test_runner": r"node --test|npm (run )?test|npx (vitest|jest)\b",
     },
     "rust": {
@@ -185,7 +176,8 @@ STACKS = {
 TEST_RULE = (
     "Each task that adds behavior owns a test file (listed in its files_owned) and its verify_cmd runs that file "
     "with the stack's test runner. Never verify with inline one-liners (node -e, python -c) or with existence checks "
-    "(grep, test -f, ls, cat). Tests stay in the repo, so later tasks cannot silently break earlier ones."
+    "(grep, test -f, ls, cat). Tests stay in the repo, so later tasks cannot silently break earlier ones. "
+    "Each test file is isolated: it creates its own temporary database, files, and ports, and cleans them up."
 )
 
 
