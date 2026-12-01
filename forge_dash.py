@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""
+forge-dash: live dashboard for a local-forge run.
+
+A sampler thread reads local state every --interval seconds and keeps a rolling history.
+A tiny HTTP server on 127.0.0.1 serves the page and /api/state. The page polls /api/state
+and redraws: KPIs, progress ring, system and LLM charts with hover, a node timeline, the
+node tree, histograms, the event feed and the log tail.
+
+Usage:
+  forge_dash.py --dir /path/to/project [--port 8765] [--interval 2]
+  then open http://127.0.0.1:8765
+"""
+
+import argparse
+import collections
+import datetime as dt
+import json
+import pathlib
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import forge_telemetry as ft  # noqa: E402
+import forge_metrics as fm  # noqa: E402
+
+HISTORY_LEN = 1800  # about 1 hour at 2s
+STATE = {"snap": None, "metrics": None, "history": collections.deque(maxlen=HISTORY_LEN), "error": None}
+LOCK = threading.Lock()
+
+
+def sample(root: pathlib.Path):
+    snap = ft.build_snapshot(root)
+    tasks = ft.read_tasks(root)
+    run_log = ft.latest_run_log(root)
+    metrics = fm.compute(root, tasks, run_log)
+    fp, lp, sy, run = snap["forge_proc"], snap["llama_proc"], snap["system"], snap["run"]
+    point = {
+        "t": time.time(),
+        "forge_cpu": fp["cpu"] if fp else 0,
+        "forge_rss": fp["rss_mb"] if fp else 0,
+        "llama_cpu": lp["cpu"] if lp else 0,
+        "llama_rss": lp["rss_mb"] if lp else 0,
+        "mem_used": sy["mem_used_gb"],
+        "load1": sy["load"][0],
+        "done": snap["done"],
+        "blocked": snap["counts"].get("blocked", 0),
+        "pending": snap["counts"].get("pending", 0),
+        "in_progress": snap["counts"].get("in_progress", 0),
+        "tok_out": run["tokens_out"],
+        "llm_s": run["llm_seconds"],
+        "turns": run["turns"],
+    }
+    with LOCK:
+        STATE["snap"] = snap
+        STATE["metrics"] = metrics
+        STATE["history"].append(point)
+        STATE["error"] = None
+
+
+def sampler(root: pathlib.Path, interval: float):
+    while True:
+        try:
+            sample(root)
+        except Exception as e:  # keep sampling through transient read errors
+            with LOCK:
+                STATE["error"] = f"{dt.datetime.now():%H:%M:%S} {e}"
+        time.sleep(interval)
+
+
+def make_handler():
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, ctype, body: bytes):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path.startswith("/api/state"):
+                with LOCK:
+                    body = json.dumps({
+                        "snap": STATE["snap"],
+                        "metrics": STATE["metrics"],
+                        "history": list(STATE["history"]),
+                        "error": STATE["error"],
+                        "server_time": time.time(),
+                    }, default=str).encode()
+                return self._send(200, "application/json", body)
+            if self.path in ("/", "/index.html"):
+                return self._send(200, "text/html; charset=utf-8", PAGE.encode("utf-8"))
+            self._send(404, "text/plain", b"not found")
+
+    return H
+
+
+PAGE = r"""<!doctype html><html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FORGE · telemetría</title>
+<style>
+:root{--bg:#000;--fg:#f5f5f7;--mut:#86868b;--dim:#48484a;--hair:rgba(255,255,255,.10);--hair2:rgba(255,255,255,.2);
+  --ok:#3ddc84;--run:#ffb020;--bad:#e82127;--pend:#5b5f66;--split:#8aa4ff;color-scheme:dark}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--fg)}
+body{font:13px/1.45 "Inter",-apple-system,system-ui,"Helvetica Neue",sans-serif;-webkit-font-smoothing:antialiased;overflow:hidden;
+  display:flex;flex-direction:column;padding-left:max(24px,env(safe-area-inset-left,0px));padding-right:max(24px,env(safe-area-inset-right,0px))}
+.mono{font-family:"SF Mono",ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.mut{color:var(--mut)} .dim{color:var(--dim)}
+header{display:flex;align-items:center;gap:16px;height:58px;flex:none;border-bottom:1px solid var(--hair)}
+.brand{font-weight:600;font-size:12px;letter-spacing:.32em}
+.brand span{color:var(--mut);font-weight:400;letter-spacing:.2em;margin-left:12px}
+.live{display:inline-flex;align-items:center;gap:8px;font-size:10.5px;letter-spacing:.18em;text-transform:uppercase;color:var(--ok)}
+.live i{width:6px;height:6px;border-radius:50%;background:var(--ok);box-shadow:0 0 10px var(--ok);animation:pulse 1.6s infinite}
+.live.stale{color:var(--bad)} .live.stale i{background:var(--bad);box-shadow:0 0 10px var(--bad);animation:none}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+.grow{flex:1}
+.banner{display:none;border:1px solid var(--bad);color:#ff8a8d;padding:6px 12px;font-size:12px;margin:8px 0 0}
+
+main{flex:1;min-height:0;display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:0;padding:10px 0 14px}
+
+/* HERO: ring + big numbers with trend ghosts */
+.hero{display:grid;grid-template-columns:200px 1fr;gap:28px;align-items:center;padding-bottom:12px;border-bottom:1px solid var(--hair)}
+.ring{width:200px;height:200px;position:relative}
+.ring .c{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
+.ring .big{font-size:56px;font-weight:200;letter-spacing:-.04em;line-height:1}
+.ring .big small{font-size:20px;font-weight:300;color:var(--mut)}
+.ring .lbl{font-size:10px;color:var(--mut);margin-top:10px;letter-spacing:.2em;text-transform:uppercase}
+.bigs{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));height:100%}
+.stat{position:relative;overflow:hidden;padding:4px 18px 4px 0;display:flex;flex-direction:column;justify-content:center;min-width:0}
+.stat+.stat{border-left:1px solid var(--hair);padding-left:18px}
+.stat .k{font-size:10px;color:var(--mut);text-transform:uppercase;letter-spacing:.2em;position:relative;z-index:1}
+.stat .v{font-size:58px;font-weight:200;letter-spacing:-.035em;line-height:1.05;margin-top:6px;font-variant-numeric:tabular-nums;white-space:nowrap;position:relative;z-index:1}
+.stat .v small{font-size:20px;font-weight:300;color:var(--mut);letter-spacing:0;margin-left:4px}
+.stat .s{font-size:11px;color:var(--dim);margin-top:6px;position:relative;z-index:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* ghost trend: a faint sparkline sitting behind the number */
+.ghost{position:absolute;left:0;right:0;bottom:0;height:70%;pointer-events:none;z-index:0}
+.ghost svg{width:100%;height:100%;display:block}
+.ghost path.line{fill:none;stroke-width:1.2;vector-effect:non-scaling-stroke;opacity:.55}
+.ghost path.area{opacity:.10}
+.hoverable{cursor:crosshair}
+
+/* MID: timeline + tabs */
+.mid{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:28px;min-height:0;padding:14px 0}
+.panel{min-height:0;display:flex;flex-direction:column}
+.panel h3{margin:0 0 12px;font-size:10px;font-weight:500;color:var(--mut);text-transform:uppercase;letter-spacing:.22em;display:flex;align-items:center;gap:12px;flex:none}
+.tabs{display:flex;gap:18px;flex:none}
+.tabs button{background:none;border:0;padding:0 0 6px;color:var(--dim);font:inherit;font-size:10px;letter-spacing:.2em;text-transform:uppercase;cursor:pointer;border-bottom:1px solid transparent}
+.tabs button.on{color:var(--fg);border-bottom-color:var(--fg)}
+.tabbody{flex:1;min-height:0;overflow:auto;margin-top:10px}
+.gantt{flex:1;min-height:0;display:flex;flex-direction:column;justify-content:space-evenly}
+.grow-row{display:grid;grid-template-columns:110px 1fr;gap:14px;align-items:center}
+.grow-row .lbl{font-size:11px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.track{position:relative;height:6px;background:rgba(255,255,255,.05)}
+.track .bar{position:absolute;top:0;bottom:0;border-radius:1px;min-width:2px}
+.track .bar.running{animation:glow 1.4s ease-in-out infinite}
+@keyframes glow{0%,100%{box-shadow:0 0 0 rgba(255,176,32,0)}50%{box-shadow:0 0 12px rgba(255,176,32,.8)}}
+.axis{display:flex;justify-content:space-between;font-size:10px;color:var(--dim);margin:8px 0 0 124px;letter-spacing:.12em;flex:none}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th{text-align:left;color:var(--dim);font-weight:400;font-size:9.5px;text-transform:uppercase;letter-spacing:.18em;padding:0 10px 8px 0}
+td{padding:6px 10px 6px 0;border-top:1px solid var(--hair);vertical-align:middle}
+td:first-child{white-space:nowrap}
+.st{display:inline-flex;align-items:center;gap:7px;font-size:10px;letter-spacing:.12em;text-transform:uppercase}
+.st i{width:5px;height:5px;border-radius:50%;background:currentColor}
+.st.done{color:var(--ok)} .st.in_progress{color:var(--run)} .st.blocked{color:var(--bad)} .st.pending{color:var(--pend)} .st.split{color:var(--split)}
+.pips i{display:inline-block;width:12px;height:2px;background:rgba(255,255,255,.12);margin-right:3px;vertical-align:middle}
+.pips i.on{background:var(--run)} .pips i.fail{background:var(--bad)} .pips i.ok{background:var(--ok)}
+.tag{font-size:9px;letter-spacing:.14em;text-transform:uppercase;padding:1px 5px;border:1px solid var(--hair2);color:var(--mut);margin-left:6px;white-space:nowrap}
+.hist{display:grid;gap:9px}
+.hist .r{display:grid;grid-template-columns:84px 1fr 26px;gap:12px;align-items:center;font-size:11px;color:var(--mut)}
+.hist .t{height:2px;background:rgba(255,255,255,.08)}
+.hist .t div{height:100%;transition:width .6s}
+.ev{display:grid;grid-template-columns:62px 10px 1fr;gap:10px;align-items:baseline;padding:6px 0;border-top:1px solid var(--hair);font-size:12px}
+.ev:first-child{border-top:0}
+.ev .t{color:var(--dim);font-size:11px}
+.ev .d{width:5px;height:5px;border-radius:50%;transform:translateY(-1px)}
+.ev .n{color:var(--mut);font-size:11px}
+pre{margin:0;white-space:pre-wrap;word-break:break-word;font:11px/1.55 "SF Mono",ui-monospace,Menlo,monospace;color:#a1a1a6}
+.errbox{border-left:2px solid var(--bad);padding:2px 0 2px 12px;margin-bottom:12px}
+.errbox h4{margin:0 0 6px;font-size:9.5px;letter-spacing:.2em;text-transform:uppercase;color:var(--bad);font-weight:500}
+.empty{color:var(--dim);font-size:12px}
+
+/* TILES: system + LLM trends, always visible */
+.tiles{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));border-top:1px solid var(--hair)}
+.tile{position:relative;overflow:hidden;padding:14px 16px 12px 0;min-width:0;display:flex;flex-direction:column;justify-content:space-between;min-height:118px}
+.tile+.tile{border-left:1px solid var(--hair);padding-left:16px}
+.tile .k{font-size:10px;color:var(--mut);text-transform:uppercase;letter-spacing:.18em;position:relative;z-index:1}
+.tile .v{font-size:40px;font-weight:200;letter-spacing:-.03em;line-height:1;position:relative;z-index:1;font-variant-numeric:tabular-nums;white-space:nowrap}
+.tile .v small{font-size:14px;font-weight:300;color:var(--mut);margin-left:3px;letter-spacing:0}
+.tile .s{font-size:10.5px;color:var(--dim);position:relative;z-index:1;white-space:nowrap}
+.tile .ghost{height:62%}
+</style></head><body>
+<header>
+  <div class="brand">FORGE<span>TELEMETRÍA</span></div>
+  <span class="live" id="live"><i></i><span id="livetxt">conectando</span></span>
+  <span class="grow"></span>
+  <span class="mono mut" id="proj" style="font-size:11px;letter-spacing:.1em"></span>
+  <span class="mono dim" id="clock" style="font-size:11px;letter-spacing:.1em"></span>
+</header>
+<div class="banner" id="banner"></div>
+
+<main>
+  <!-- HERO -->
+  <section class="hero">
+    <div class="ring">
+      <svg viewBox="0 0 200 200" width="200" height="200">
+        <circle cx="100" cy="100" r="92" fill="none" stroke="rgba(255,255,255,.08)" stroke-width="1"/>
+        <circle id="ringFg" cx="100" cy="100" r="92" fill="none" stroke="#f5f5f7" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="0 578" transform="rotate(-90 100 100)" style="transition:stroke-dasharray .8s ease"/>
+        <circle id="ringRun" cx="100" cy="100" r="92" fill="none" stroke="#ffb020" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="0 578" transform="rotate(-90 100 100)" style="transition:stroke-dasharray .8s ease"/>
+      </svg>
+      <div class="c"><div class="big num" id="ringPct">0<small>%</small></div><div class="lbl" id="ringLbl">hojas</div></div>
+    </div>
+    <div class="bigs" id="stats"></div>
+  </section>
+
+  <!-- MID -->
+  <section class="mid">
+    <div class="panel">
+      <h3>Línea de tiempo <span class="dim" style="letter-spacing:.05em;text-transform:none;font-size:11px">cada nodo, de arranque a fin</span></h3>
+      <div class="gantt" id="gantt"></div>
+      <div class="axis" id="axis"></div>
+    </div>
+    <div class="panel">
+      <h3>
+        <div class="tabs" id="tabs">
+          <button data-tab="tree" class="on">Nodos</button>
+          <button data-tab="events">Eventos</button>
+          <button data-tab="hist">Intentos</button>
+          <button data-tab="log">Log</button>
+        </div>
+      </h3>
+      <div class="tabbody" id="tabbody"></div>
+    </div>
+  </section>
+
+  <!-- TILES -->
+  <section class="tiles" id="tiles"></section>
+</main>
+
+<script>
+const C={white:'#f5f5f7',blue:'#8aa4ff',teal:'#7fdbff',amber:'#ffb020',rose:'#ff6b9a',ok:'#3ddc84',bad:'#e82127',pend:'#5b5f66',split:'#8aa4ff'};
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const f=(n,d=1)=>(n==null||isNaN(n))?'–':Number(n).toFixed(d);
+const fmtDur=s=>{ if(s==null) return '–'; s=Math.round(s); const h=Math.floor(s/3600), m=Math.floor(s%3600/60), x=s%60; return h? `${h}h ${m}m` : m? `${m}m ${x}s` : `${x}s`; };
+const hhmm=ts=>new Date(ts*1000).toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+const STATUS_COL={done:C.ok,in_progress:C.amber,blocked:C.bad,pending:C.pend,split:C.split};
+const STATUS_ES={done:'hecho',in_progress:'en curso',blocked:'bloqueado',pending:'pendiente',split:'dividido'};
+
+/* ghost trend: sparkline drawn behind a number. Hover swaps the number for the hovered sample. */
+function ghost(host, vals, color, fmtFn){
+  let g=host.querySelector('.ghost');
+  if(!g){ g=document.createElement('div'); g.className='ghost'; host.prepend(g); }
+  host._vals=vals; host._fmt=fmtFn; host._color=color;
+  if(vals.length<2){ g.innerHTML=''; return; }
+  const W=400,H=100,n=vals.length;
+  const max=Math.max(...vals,1e-9), min=Math.min(...vals), span=(max-min)||Math.max(Math.abs(max),1);
+  const pts=vals.map((v,i)=>[n>1?i*W/(n-1):W/2, H-4-((v-min)/span)*(H-12)]);
+  const line='M'+pts.map(p=>p[0].toFixed(1)+','+p[1].toFixed(1)).join(' L');
+  const area=line+` L${W},${H} L0,${H} Z`;
+  const gid='g'+(host.dataset.gid||(host.dataset.gid=Math.random().toString(36).slice(2,8)));
+  g.innerHTML=`<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+    <defs><linearGradient id="${gid}" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="${color}" stop-opacity=".9"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>
+    <path class="area" d="${area}" fill="url(#${gid})"/>
+    <path class="line" d="${line}" stroke="${color}"/></svg>`;
+  if(!host._hoverBound){
+    host._hoverBound=true;
+    host.classList.add('hoverable');
+    host.addEventListener('mousemove',e=>{
+      const v=host._vals; if(!v||v.length<2) return;
+      const r=host.getBoundingClientRect(); const px=(e.clientX-r.left)/r.width;
+      const i=Math.max(0,Math.min(v.length-1,Math.round(px*(v.length-1))));
+      const el=host.querySelector('[data-val]');
+      if(el){ el.innerHTML=host._fmt(v[i]); el.dataset.hover='1'; }
+      const sub=host.querySelector('[data-sub]');
+      if(sub){ const ago=v.length-1-i; sub.textContent= ago? `hace ${ago} ${ago===1?'muestra':'muestras'}` : 'ahora'; sub.dataset.hover='1'; }
+    });
+    host.addEventListener('mouseleave',()=>{
+      const el=host.querySelector('[data-val]'); if(el){ el.innerHTML=host._fmt(host._vals.at(-1)); delete el.dataset.hover; }
+      const sub=host.querySelector('[data-sub]'); if(sub){ sub.dataset.hover=''; }
+      host._drawSub && host._drawSub();
+    });
+  }
+}
+
+function avg(arr){ return arr.length? arr.reduce((a,b)=>a+b,0)/arr.length : null; }
+function rolling(arr,w){ return arr.map((_,i)=>avg(arr.slice(Math.max(0,i-w+1),i+1))); }
+
+function renderHero(s,m,H){
+  const pct=s.pct||0, c=s.counts||{}, tot=s.total_leaves||1;
+  $('ringPct').innerHTML=Math.round(pct)+'<small>%</small>';
+  $('ringLbl').textContent=`${s.done} de ${s.total_leaves} hojas`;
+  const circ=2*Math.PI*92;
+  $('ringFg').setAttribute('stroke-dasharray',`${(pct/100*circ).toFixed(1)} ${circ.toFixed(1)}`);
+  const donePct=(c.done||0)/tot*100, runPct=(c.in_progress||0)/tot*100;
+  $('ringRun').setAttribute('stroke-dasharray',`${(runPct/100*circ).toFixed(1)} ${circ.toFixed(1)}`);
+  $('ringRun').setAttribute('transform',`rotate(${-90+donePct*3.6} 100 100)`);
+
+  const tp=m.throughput, e=m.eta, vr=m.verify_pass_rate;
+  const vSeries=rolling(m.series.verify.map(x=>x*100),10);
+  const hd=H.map(p=>p.done), hp=H.map(p=>p.pending);
+  const stats=[
+    {k:'Hojas', v:`${s.done}<small>/${s.total_leaves}</small>`, sub:`${s.pct}% · bloqueadas ${c.blocked||0}`, series:hd, color:C.white, fmt:v=>`${v}`},
+    {k:'ETA restante', v: e.eta_seconds!=null? fmtDur(e.eta_seconds):'–', sub: e.eta_seconds!=null? `hasta ${fmtDur(e.eta_high_seconds)}`:'esperando nodos', series:hp, color:C.blue, fmt:v=>`${v}`},
+    {k:'Nodos / hora', v:f(tp.nodes_per_hour,1), sub:`${tp.done_last_hour} en la última hora`, series:hd, color:C.teal, fmt:v=>f(v,1)},
+    {k:'Verify pasa', v: vr==null?'–':`${Math.round(vr)}<small>%</small>`, sub:`${m.series.verify.length} corridas`, series:vSeries.length>1?vSeries:[0,0], color:C.ok, fmt:v=>`${Math.round(v)}%`},
+    {k:'Nodo promedio', v: fmtDur(tp.avg_node_seconds_recent5), sub:'últimos 5 nodos', series:m.timeline.filter(b=>b.status==='done').map(b=>b.seconds), color:C.amber, fmt:v=>fmtDur(v)},
+  ];
+  const host=$('stats');
+  if(!host.dataset.built){
+    host.innerHTML=stats.map((st,i)=>`<div class="stat" id="st${i}"><div class="k">${st.k}</div><div class="v" data-val>${st.v}</div><div class="s" data-sub>${st.sub}</div></div>`).join('');
+    host.dataset.built='1';
+  }
+  stats.forEach((st,i)=>{
+    const el=$('st'+i);
+    el.querySelector('.k').textContent=st.k;
+    if(!el.querySelector('[data-val]').dataset.hover){ el.querySelector('[data-val]').innerHTML=st.v; }
+    if(!el.querySelector('[data-sub]').dataset.hover){ el.querySelector('[data-sub]').textContent=st.sub; }
+    el._drawSub=null;
+    // ghost is cached per element; hover uses the live fmt
+    el.dataset.fmt='1';
+    ghost(el, st.series, st.color, st.fmt);
+  });
+}
+
+function renderGantt(m){
+  const tl=m.timeline.slice(-10);
+  if(!tl.length){ $('gantt').innerHTML='<div class="empty">Sin nodos arrancados todavía.</div>'; $('axis').innerHTML=''; return; }
+  const t0=Math.min(...tl.map(b=>b.start)), t1=Math.max(...tl.map(b=>b.end||b.start), Date.now()/1000);
+  const span=Math.max(t1-t0,1);
+  $('gantt').innerHTML=tl.map(b=>{
+    const left=((b.start-t0)/span*100), w=Math.max(((b.end-b.start)/span*100),0.5);
+    const col=STATUS_COL[b.status]||C.pend;
+    return `<div class="grow-row"><div class="lbl mono" title="${esc(b.title)}">${esc(b.id)}</div>
+      <div class="track" title="${esc(b.id)} · ${STATUS_ES[b.status]||b.status} · ${fmtDur(b.seconds)}"><div class="bar ${b.status==='in_progress'?'running':''}" style="left:${left.toFixed(2)}%;width:${w.toFixed(2)}%;background:${col}"></div></div></div>`;
+  }).join('');
+  $('axis').innerHTML=`<span>${hhmm(t0)}</span><span>${hhmm(t0+span/2)}</span><span>${hhmm(t1)}</span>`;
+}
+
+let TAB='tree', LAST=null;
+function renderTab(s,m){
+  const b=$('tabbody');
+  if(TAB==='tree'){
+    const pipOf=n=>{ const a=Math.min(n.attempts,3); let h=''; for(let i=1;i<=3;i++){ const cls=i<=a?(n.status==='done'?'ok':(n.status==='blocked'?'fail':'on')):''; h+=`<i class="${cls}"></i>`; } return `<span class="pips">${h}</span>`; };
+    b.innerHTML='<table><tr><th>nodo</th><th>estado</th><th>int.</th><th>título</th></tr>'+s.nodes.map(n=>
+      `<tr><td class="mono">${'<span style="display:inline-block;width:'+(n.depth*12)+'px"></span>'}${esc(n.id)}</td>
+       <td><span class="st ${esc(n.status)}"><i></i>${esc(STATUS_ES[n.status]||n.status)}</span></td>
+       <td>${pipOf(n)}</td>
+       <td>${esc(n.title.slice(0,70))}${n.repaired?'<span class="tag">verify reparado</span>':''}${n.rewritten?'<span class="tag">reescrito</span>':''}</td></tr>`).join('')+'</table>';
+  } else if(TAB==='events'){
+    const EVCOL={task_started:C.amber,task_done:C.ok,task_blocked:C.bad,task_split:C.split,task_rewritten:C.rose,verify_repaired:C.teal,plan_created:C.blue,milestone_expanded:C.blue};
+    const EVLBL={task_started:'arranca',task_done:'terminado',task_blocked:'bloqueado',task_split:'dividido',task_rewritten:'reescrito',verify_repaired:'verify reparado',plan_created:'plan creado',milestone_expanded:'nuevo hito'};
+    const ev=s.events.slice().reverse().slice(0,30);
+    b.innerHTML= ev.length? ev.map(e=>{
+      const id=e.id||(e.children? e.parent+' → '+e.children.join(', '):e.parent)||'';
+      return `<div class="ev"><span class="t mono">${esc((e.ts||'').slice(11,19))}</span><span class="d" style="background:${EVCOL[e.event]||C.pend}"></span><div><span>${esc(EVLBL[e.event]||e.event)}</span> <span class="n mono">${esc(id)}</span></div></div>`;}).join('') : '<div class="empty">sin eventos</div>';
+  } else if(TAB==='hist'){
+    const hist=(obj,col,lab)=>{ const en=Object.entries(obj); const mx=Math.max(...en.map(e=>e[1]),1); return en.length? en.map(([k,v])=>`<div class="r"><span>${lab(k)}</span><div class="t"><div style="width:${(v/mx*100).toFixed(1)}%;background:${col}"></div></div><span class="num" style="text-align:right">${v}</span></div>`).join('') : '<div class="empty">–</div>'; };
+    b.innerHTML=`<div class="hist" style="margin-bottom:22px">${hist(m.attempts_hist,C.amber,k=>k+(k==='1'?' intento':' intentos'))}</div>
+      <div class="panel" style="margin-bottom:0"><h3 style="margin-top:6px">Profundidad</h3></div>
+      <div class="hist">${hist(m.depth_hist,C.split,k=>'nivel '+k)}</div>`;
+  } else if(TAB==='log'){
+    const se=m.series;
+    b.innerHTML=(se.last_verify_output?`<div class="errbox"><h4>Última salida de verify que falló</h4><pre>${esc(se.last_verify_output)}</pre></div>`:'')+
+      `<pre>${esc((s.run.last_lines||[]).join('\n'))}</pre>`;
+  }
+}
+
+function render(j){
+  const s=j.snap, m=j.metrics, H=j.history||[];
+  if(j.error){ $('banner').style.display='block'; $('banner').textContent='Error de muestreo: '+j.error; } else $('banner').style.display='none';
+  if(!s||!m) return;
+  $('proj').textContent=s.project.split('/').slice(-2).join('/');
+  $('clock').textContent=new Date().toLocaleTimeString('es-AR');
+  renderHero(s,m,H);
+  renderGantt(m);
+  renderTab(s,m);
+
+  // tiles: last value big, ghost trend behind, hover shows sample
+  const sv=k=>H.map(p=>p[k]);
+  const tiles=[
+    {k:'CPU forge', series:sv('forge_cpu'), color:C.white, unit:'%', dec:1, fmt:v=>f(v,1)+'<small>%</small>'},
+    {k:'RAM llama', series:H.map(p=>p.llama_rss/1024), color:C.blue, unit:' GB', dec:2, fmt:v=>f(v,1)+'<small>GB</small>'},
+    {k:'Memoria sistema', series:sv('mem_used'), color:C.teal, unit:' GB', dec:1, fmt:v=>f(v,1)+'<small>GB</small>'},
+    {k:'Latencia turno', series:m.series.turn_dt, color:C.amber, unit:' s', dec:1, fmt:v=>f(v,1)+'<small>s</small>'},
+    {k:'Velocidad', series:m.series.tok_s, color:C.teal, unit:' tok/s', dec:1, fmt:v=>f(v,0)+'<small>tok/s</small>'},
+    {k:'Contexto', series:m.series.prompt_tok, color:C.rose, unit:' tok', dec:0, fmt:v=>f(v/1000,1)+'<small>k tok</small>'},
+  ];
+  const host=$('tiles');
+  if(!host.dataset.built){
+    host.innerHTML=tiles.map((t,i)=>`<div class="tile" id="tl${i}"><div class="k">${t.k}</div><div class="v" data-val></div><div class="s" data-sub></div></div>`).join('');
+    host.dataset.built='1';
+  }
+  tiles.forEach((t,i)=>{
+    const el=$('tl'+i);
+    const last=t.series.length? t.series[t.series.length-1] : null;
+    const valEl=el.querySelector('[data-val]');
+    if(!valEl.dataset.hover) valEl.innerHTML= last==null? '–' : t.fmt(last);
+    const sub=el.querySelector('[data-sub]');
+    if(!sub.dataset.hover){ const mn=t.series.length?Math.min(...t.series):null, mx=t.series.length?Math.max(...t.series):null; sub.textContent= last==null?'sin datos': `mín ${f(mn,t.dec)} · máx ${f(mx,t.dec)}`; }
+    ghost(el, t.series, t.color, t.fmt);
+  });
+}
+
+let lastState=null;
+async function tick(){
+  try{
+    const r=await fetch('/api/state',{cache:'no-store'});
+    const j=await r.json();
+    $('live').classList.remove('stale'); $('livetxt').textContent='en vivo';
+    lastState=j; render(j);
+  }catch(e){
+    $('live').classList.add('stale'); $('livetxt').textContent='sin conexión';
+  }
+}
+document.getElementById('tabs').addEventListener('click',e=>{
+  const b=e.target.closest('button'); if(!b) return;
+  TAB=b.dataset.tab;
+  document.querySelectorAll('#tabs button').forEach(x=>x.classList.toggle('on',x===b));
+  if(lastState&&lastState.snap) renderTab(lastState.snap,lastState.metrics);
+});
+tick(); setInterval(tick,2000);
+</script></body></html>
+"""
+
+
+def main():
+    ap = argparse.ArgumentParser(description="forge live dashboard")
+    ap.add_argument("--dir", default=".")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--interval", type=float, default=2.0)
+    args = ap.parse_args()
+    root = pathlib.Path(args.dir).resolve()
+    sample(root)
+    threading.Thread(target=sampler, args=(root, args.interval), daemon=True).start()
+    srv = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler())
+    print(f"forge-dash on http://127.0.0.1:{args.port} (project {root})", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
