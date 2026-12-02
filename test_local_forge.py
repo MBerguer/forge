@@ -198,6 +198,30 @@ sp.wait(timeout=180)
 st = _json.loads((X / ".forge" / "supervisor.json").read_text())
 check("supervisor: restarts after a crash and finishes", st["state"] == "finished" and st["restarts"] == 1 and st["last_decision"] == "finish: accepted")
 
+# in-place mode: empty repo on main gets a work branch, old forge state is archived, long prompts keep the user's words
+IDEA_TXT = ("/ Tengo esta idea que quiero hacer en go:\n\nMitame (track your looks) es una app para guardar tus looks (uñas, pelo, labios y ropa) "
+            "con foto y un checklist de un toque, y ver después lo que normalmente no ves: cuánto gastás por mes, cuánto te dura cada manicura, "
+            "qué peinado o color te queda mejor y cuándo te toca el próximo retoque. Para manicuras y peluqueras, la misma app funciona como ficha de clienta.\n\n11/29")
+lf.call_llm = lambda *a, **k: ({"content": '{"project_name":"mitame","stack":"node","idea_md":"- photos\\n- checklist","hours":5}'}, "stop", {}, 0.0)
+cfgL = fa.intake(IDEA_TXT, KR)
+check("long prompt: go wins over model's node", cfgL["stack"] == "go")
+check("long prompt: no reuse, user's words kept", cfgL["reuse_idea_from"] is None and "checklist de un toque" in cfgL["idea_md"] and not cfgL["idea_md"].startswith("# /"))
+check("long prompt: model notes appended", "Expanded notes" in cfgL["idea_md"])
+Hd = pathlib.Path(tempfile.mkdtemp())
+subprocess.run("git init -q -b main && touch LICENSE && git add LICENSE && git commit -q -m init && mkdir -p .forge && echo '{}' > .forge/tasks.json", shell=True, cwd=Hd)
+ok, br = fa.prepare_here(Hd, "mitame-go", force=False)
+check("here: branch created from main", ok and br == "forge/mitame-go" and subprocess.run("git branch --show-current", shell=True, cwd=Hd, capture_output=True, text=True).stdout.strip() == br)
+check("here: old .forge archived", not (Hd / ".forge").exists() and any(p.name.startswith(".forge-archive-") for p in Hd.iterdir()))
+check("here: forge runtime files ignored", ".forge/*.log" in (Hd / ".gitignore").read_text())
+(Hd / "main.go").write_text("package main\n")
+check("here: refuses a folder with code", fa.prepare_here(Hd, "x", force=False)[0] is False)
+# rollback keeps .forge state
+R2 = pathlib.Path(tempfile.mkdtemp())
+subprocess.run("git init -q && mkdir .forge && echo v1 > .forge/tasks.json && echo a > a.txt && git add -A && git commit -q -m c", shell=True, cwd=R2)
+(R2 / ".forge" / "tasks.json").write_text("v2"); (R2 / "a.txt").write_text("changed")
+lf.git_rollback_working_tree(R2)
+check("rollback reverts code, keeps .forge", (R2 / "a.txt").read_text().strip() == "a" and (R2 / ".forge" / "tasks.json").read_text() == "v2")
+
 # MCP handshake and a status call
 mcp = subprocess.Popen([_sys.executable, str(HERE / "forge_mcp.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}},

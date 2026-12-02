@@ -141,11 +141,26 @@ def match_known(prompt: str, known: list[dict]) -> dict | None:
     return None
 
 
-def intake(prompt: str, root: pathlib.Path = PROJECTS_ROOT, api_url: str | None = None, model: str | None = None) -> dict:
+REUSE_MAX_PROMPT = 300  # a longer prompt carries its own idea; a short one ("mitame en go") may point at a known project
+
+
+def clean_prompt(prompt: str) -> str:
+    """Drop chat artifacts: a lone leading slash, surrounding blank lines."""
+    lines = prompt.strip().splitlines()
+    if lines and lines[0].strip().startswith("/"):
+        lines[0] = lines[0].strip().lstrip("/").strip()
+    return "\n".join(lines).strip()
+
+
+def intake(prompt: str, root: pathlib.Path = PROJECTS_ROOT, api_url: str | None = None, model: str | None = None,
+           exclude: pathlib.Path | None = None) -> dict:
     lf = _lf()
+    prompt = clean_prompt(prompt)
     api_url = api_url or os.environ.get("FORGE_ARCHITECT_API_URL") or lf.DEFAULT_API
     model = model or os.environ.get("FORGE_ARCHITECT_MODEL") or lf.DEFAULT_MODEL
-    known = known_projects(root)
+    known = [k for k in known_projects(root) if not exclude or pathlib.Path(k["dir"]).resolve() != exclude.resolve()]
+    if len(prompt) > REUSE_MAX_PROMPT:
+        known = []
     cfg = {}
     sys_prompt = (
         "You turn a request into the config of an autonomous coding pipeline. Output ONLY a JSON object:\n"
@@ -181,7 +196,10 @@ def intake(prompt: str, root: pathlib.Path = PROJECTS_ROOT, api_url: str | None 
     if reuse and stack not in base:
         base = f"{slugify(reuse['name'])}-{stack}"
     idea = (cfg.get("idea_md") or "").strip()
-    if reuse:
+    if len(prompt) > REUSE_MAX_PROMPT:
+        # The user wrote the idea: keep their words verbatim and add the model's expansion as notes.
+        idea = f"# {base.replace('-', ' ').title()}\n\n{prompt}\n" + (f"\n## Expanded notes (intake)\n{idea}\n" if idea else "")
+    elif reuse:
         src = pathlib.Path(reuse["dir"])
         idea_src = src / "IDEA.md" if (src / "IDEA.md").is_file() else src / ".forge" / "IDEA.md"
         idea = idea_src.read_text(encoding="utf-8") + (f"\n\n## Notes from the request\n{idea}\n" if idea else "")
@@ -284,8 +302,45 @@ def start_dashboard(project: pathlib.Path) -> int:
     return port
 
 
+HERE_ALLOWED = {".git", ".claude", ".forge", ".gitignore", ".gitattributes", "LICENSE", "LICENSE.md", "README.md", "README",
+                ".DS_Store", ".vscode", ".idea", "IDEA.md", ".github"}
+FORGE_GITIGNORE = [".forge/*.log", ".forge/events.jsonl", ".forge/forge.lock", ".forge/supervisor.json", ".forge/*.tmp",
+                   "node_modules/", "__pycache__/", ".DS_Store"]
+
+
+def prepare_here(project: pathlib.Path, slug: str, force: bool) -> tuple[bool, str]:
+    """Build inside the current repo: it must be (nearly) empty; old forge state is archived; main gets a work branch."""
+    lf = _lf()
+    extra = sorted(p.name for p in project.iterdir() if p.name not in HERE_ALLOWED)
+    if extra and not force:
+        return False, f"this folder already has code ({', '.join(extra[:6])}). Use an empty branch, or pass --force."
+    sup = read_json(project / ".forge" / "supervisor.json", {})
+    if pid_alive(sup.get("pid")):
+        return False, "a forge supervisor is already running here. Use `local-forge ps` or stop it first."
+    fd = project / ".forge"
+    if fd.is_dir() and any(fd.rglob("*.json")):
+        fd.rename(project / f".forge-archive-{time.strftime('%Y%m%d-%H%M%S')}")
+    lf.ensure_git(project)
+    _, branch, _ = lf.run_sh("git branch --show-current", project)
+    branch = branch.strip()
+    if branch in ("main", "master", ""):
+        name, n = f"forge/{slug}", 2
+        while lf.run_sh(f"git rev-parse --verify --quiet refs/heads/{name}", project)[0] == 0:
+            name, n = f"forge/{slug}-{n}", n + 1
+        lf.run_sh(f"git switch -q -c {name}", project)
+        branch = name
+    gi = project / ".gitignore"
+    have = gi.read_text(encoding="utf-8").splitlines() if gi.exists() else []
+    missing = [l for l in FORGE_GITIGNORE if l not in have]
+    if missing:
+        gi.write_text("\n".join(have + missing).strip() + "\n", encoding="utf-8")
+    return True, branch
+
+
 def cmd_start(args) -> int:
-    prompt = " ".join(args.prompt).strip()
+    prompt = (sys.stdin.read() if args.prompt_file == "-" else pathlib.Path(args.prompt_file).read_text(encoding="utf-8")) \
+        if args.prompt_file else " ".join(args.prompt or [])
+    prompt = prompt.strip()
     if not prompt:
         print("Tell me what to build: local-forge start \"...\"")
         return 1
@@ -293,7 +348,11 @@ def cmd_start(args) -> int:
     root = pathlib.Path(args.root).expanduser()
     say = (lambda *a: None) if args.json else (lambda *a: print(*a, flush=True))
     say("[start] reading the request...")
-    cfg = intake(prompt, root)
+    here = pathlib.Path.cwd() if args.here else None
+    if here is not None:
+        rc, top, _ = lf.run_sh("git rev-parse --show-toplevel", here)
+        here = pathlib.Path(top.strip()) if rc == 0 and top.strip() else here
+    cfg = intake(prompt, root, exclude=here)
     say(f"[start] project {cfg['project_name']} · stack {cfg['stack']} · {cfg['hours']} h"
         + (f" · idea from {cfg['reuse_idea_from']}" if cfg["reuse_idea_from"] else ""))
     checks = doctor(cfg["stack"], root)
@@ -307,8 +366,18 @@ def cmd_start(args) -> int:
         elif failed:
             print("[start] fix the failed checks and run the same command again.")
         return 1 if failed else 0
-    project = unique_dir(root, cfg["project_name"])
-    project.mkdir(parents=True, exist_ok=True)
+    branch = None
+    if here is not None:
+        project = here
+        ok, info = prepare_here(project, cfg["project_name"], args.force)
+        if not ok:
+            print(json.dumps({"ok": False, "error": info}) if args.json else f"[start] {info}")
+            return 1
+        branch = info
+        say(f"[start] building in {project} on branch {branch}")
+    else:
+        project = unique_dir(root, cfg["project_name"])
+        project.mkdir(parents=True, exist_ok=True)
     (project / "IDEA.md").write_text(cfg["idea_md"], encoding="utf-8")
     lf.ensure_git(project)
     lf.save_stack(project, cfg["stack"])
@@ -321,7 +390,7 @@ def cmd_start(args) -> int:
         sup_cmd = ["caffeinate", "-i", *sup_cmd]
     spawn_detached(sup_cmd, project / ".forge" / "supervisor.log", project)
     register(project)
-    result = {"ok": True, "project": str(project), "dashboard": f"http://127.0.0.1:{port}",
+    result = {"ok": True, "project": str(project), "branch": branch, "dashboard": f"http://127.0.0.1:{port}",
               "config": {k: v for k, v in cfg.items() if k != "idea_md"}}
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
@@ -542,7 +611,10 @@ def cmd_supervise(args) -> int:
 
 def add_commands(sub):
     p = sub.add_parser("start", help="One prompt: intake, doctor, project folder, dashboard and supervisor")
-    p.add_argument("prompt", nargs="+")
+    p.add_argument("prompt", nargs="*")
+    p.add_argument("--prompt-file", help="Read the prompt from a file, or '-' for stdin (safe for long, multi-line ideas)")
+    p.add_argument("--here", action="store_true", help="Build in the current git repo (empty branch) instead of a new folder")
+    p.add_argument("--force", action="store_true", help="With --here: allow a folder that already has files")
     p.add_argument("--root", default=str(PROJECTS_ROOT), help="Folder for new projects (default: ~/src)")
     p.add_argument("--dry-run", action="store_true", help="Only intake and doctor; create nothing")
     p.add_argument("--json", action="store_true")

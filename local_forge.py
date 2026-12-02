@@ -348,7 +348,8 @@ def git_commit_all(root: pathlib.Path, msg: str) -> bool:
 
 def git_rollback_working_tree(root: pathlib.Path):
     """Revert uncommitted edits and remove untracked non-.forge files after a failed node."""
-    run_sh("git checkout -- .", root)
+    # Keep .forge out of the rollback: tasks.json and progress.md must survive a failed node.
+    run_sh("git checkout -- . ':(exclude).forge'", root)
     run_sh("git clean -fd -e .forge", root)
 
 
