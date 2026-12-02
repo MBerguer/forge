@@ -1,100 +1,143 @@
-# `local-forge` — Motor Autónomo Recursivo para Sesiones Locales de 15+ Horas
+# forge
 
-`local-forge` implementa un pipeline **100% local, cero dependencias externas** sobre Apple Silicon (M3 Max 64 GB + LM Studio) diseñado para competir contra modelos frontier (*one-shot single prompt*) mediante **refinamiento paso a paso de Dijkstra + Divide & Conquer recursivo + Ralph Loop con contexto fresco**.
+Give it one prompt with a product idea. A local LLM plans the product, writes it, tests it, and keeps improving it for hours. Everything runs on your own machine.
 
----
+```
+/forge I want this in Go: an app to track my looks (nails, hair, lips, clothes) with photos ...
+```
 
-## Cómo funciona la arquitectura
+forge reads the prompt and picks a project name, a language stack and a time budget. It checks the machine, creates a `forge/<name>` branch in the current repo and opens a live dashboard. A supervisor then keeps the run alive until the budget ends or the product passes its acceptance tests.
+
+It is plain Python 3 with the standard library only. You need an OpenAI-compatible LLM server: LM Studio, Ollama, llama.cpp or any other.
+
+## How it works
 
 ```mermaid
 flowchart TD
-  IDEA["Tu IDEA.md"] --> PLAN["1. local-forge plan\nArchitect genera SPEC.md + CONTRACT.md + .forge/tasks.json (DAG)"]
-  PLAN --> PICK["2. Tomar siguiente nodo listo\n(orden topológico, dependencias cumplidas)"]
-  PICK --> WORK["3. Worker con contexto FRESCO (~1.2K–5K tok)\n100% GPU (--parallel 1, 43–47 tok/s)"]
-  WORK --> VER{"4. verify_cmd determinístico\n(tests / node --check / tsc / pytest)"}
-  VER -->|"PASS (exit 0)"| COMMIT["git commit atómico\n+ log en .forge/progress.md"]
-  COMMIT --> MORE{"¿Quedan nodos\no tiempo (--continuous)?"}
-  MORE -->|"Quedan nodos"| PICK
-  MORE -->|"DAG completo + --continuous"| EXPAND["5. Auditoría de Milestone N+1\nInspecciona repo vs SPEC.md\ny genera nuevas tareas (E2E, polish, edge cases)"]
-  EXPAND -->|"Nuevas tareas"| PICK
-  EXPAND -->|"complete: true"| END["Fin limpio"]
-  VER -->|"FAIL (intento 1)"| WORK
-  VER -->|"FAIL (intento 2)"| RB["git rollback limpio\n(descarta código roto)"]
-  RB --> SPLIT["Subdivisión recursiva (profundidad ≤ 3)\nRompe el nodo en 2–3 sub-nodos más simples\ny reconecta dependencias del DAG"]
-  SPLIT --> PICK
+  P["Your prompt"] --> I["Intake: name, stack, hours, IDEA.md"]
+  I --> A["Architect: SPEC, CONTRACT, task graph"]
+  A --> R["Reviewer: checks the plan against the idea"]
+  R -->|problems| A
+  R --> Q["QA: black-box acceptance tests, written before any code"]
+  Q --> W["Worker: one small task, fresh context"]
+  W --> V{"Task test + project gate"}
+  V -->|pass| C["git commit, acceptance score X/Y"]
+  V -->|fail| D["Diagnose: repair the test, rewrite, or split the task"]
+  D --> W
+  C --> M{"All tasks done?"}
+  M -->|no| W
+  M -->|yes| F{"Acceptance tests pass?"}
+  F -->|no| X["Fix round: new tasks from the failures"]
+  X --> W
+  F -->|yes| N["Next milestone, until the budget ends"]
 ```
 
-### Por qué resiste sesiones desatendidas de 15+ horas
-1. **Cero *context rot***: cada nodo arranca con un prompt limpio de `~1,200–5,000` tokens (solo `CONTRACT.md` + la tarea actual + los archivos propios), manteniendo prefill de `<2s` y `43–47 tok/s` constantes desde la hora 1 hasta la hora 15.
-2. **Estado persistido en disco + Git**: todo vive en `.forge/tasks.json`, `.forge/progress.md`, `.forge/events.jsonl` y commits atómicos de Git. Si se corta la luz o frenás con `Ctrl+C`, volver a correr `local-forge run` retoma exactamente en el siguiente nodo pendiente.
-3. **Rollback antes de subdividir**: cuando un nodo falla 2 veces, `git checkout -- . && git clean -fd -e .forge` elimina el código roto antes de crear los sub-nodos `T3.1`, `T3.2`, `T3.3`, evitando contaminación entre intentos.
-4. **Prevención de suspensión en macOS**: `--prevent-sleep` envuelve el proceso en `caffeinate -i` automáticamente.
-5. **Reintentos ante hipos de LM Studio**: backoff automático en errores HTTP transitorios.
+The main ideas:
 
----
+- **Small tasks, fresh context.** Each task gets the contract, its own files and the real code of its dependencies. A small local model stays fast and accurate for many hours.
+- **Tests decide.** Every task owns a test file, and its `verify_cmd` runs that file with the stack's test runner. After each task a project gate runs the full test suite with the toolchain itself (`go test ./...`, `cargo test`, `node --test`, pytest). Fake passes such as skipped tests or "server not reachable" count as failures.
+- **Acceptance tests come first.** A separate QA role writes black-box tests in `acceptance/` from the spec. They start the real app with `run_cmd` on a free port and talk to it over HTTP or the CLI. Workers can never edit them.
+- **Failures are diagnosed.** Each failure is classed as a broken test, a timeout, a missing dependency, an interface mismatch or a logic error. Each class has its own fix: repair the test, rewrite the task, or split it into smaller steps.
+- **It learns.** When a task fails and then passes, forge keeps a one-line lesson per stack in `~/.local-forge/lessons/`. Later plans and workers read these lessons.
+- **It survives.** All state lives in `.forge/` and git. The supervisor restarts crashed runs with backoff, detects stalls, and retries blocked tasks.
 
-## Preparación antes de lanzar tu sesión de 15 horas
+Supported stacks: Go, Rust, Python, Node (JS and TS) and Java, plus a generic mode. forge detects the stack from the files in the repo or from the language you name in the prompt.
 
-### 1. Levantar LM Studio optimizado (M3 Max 64 GB)
+## Requirements
+
+- Python 3.10 or newer, and git
+- The toolchain of the stack you ask for (go, cargo, node, ...)
+- An OpenAI-compatible LLM server. Default: LM Studio at `http://127.0.0.1:1234/v1`
+- A capable coding model. forge was tuned with `qwen3.8-35b-a3b-distill` (Q4_K_M, 64K context) on an M3 Max with 64 GB, at about 45 tok/s.
+
+## Install
+
 ```bash
-lms server start
+git clone https://github.com/MBerguer/forge.git ~/src/forge
+ln -s ~/src/forge/local_forge.py ~/.local/bin/local-forge   # any folder on your PATH
+local-forge doctor
 ```
-*(Carga `qwen3.8-35b-a3b-distill` con `-c 65536 --parallel 1 --gpu max`, `20.43 GiB` en Metal, 100% GPU dedicada).*
 
-### 2. Escribir un `IDEA.md` bueno (clave para competir contra Opus 5.5)
-Creá una carpeta para tu proyecto nuevo y escribí un `IDEA.md` claro que incluya:
-* **Objetivo y usuarios**: qué hace la app y qué problema resuelve.
-* **Stack preferido** (ej. Node.js + SQLite / React / FastAPI / etc., idealmente herramientas ya instaladas en tu Mac).
-* **Features obligatorias (MVP)** y **Features de polish (Milestones 2+)**: auth, tests E2E, responsive UI, export/import, accesibilidad, performance, manejo de errores.
-* **Criterio de éxito verificable**: cómo se levanta y cómo se testea (`npm test`, `pytest`, etc.).
+`doctor` checks the LLM server, the toolchain, git, python3 and disk space. If LM Studio is installed but stopped, doctor starts it.
 
-### 3. Generar el Plan y Revisar `SPEC.md` + `CONTRACT.md`
+### Slash commands (OpenCode, T3 Code, Claude Code)
+
 ```bash
-mkdir -p ~/src/mi-nueva-idea
-cd ~/src/mi-nueva-idea
-
-local-forge plan --dir . --idea ./IDEA.md
+cp ~/src/forge/commands/*.md ~/.config/opencode/commands/   # OpenCode and T3 Code
+cp ~/src/forge/commands/*.md ~/.claude/commands/            # Claude Code
 ```
-> **Tip pro:** antes de dejarlo correr 15 horas, revisá 2 minutos `.forge/CONTRACT.md` y `.forge/tasks.json`. Si el contrato de rutas/tipos/archivos está claro desde el minuto 0, los 15 horas de ejecución autónoma producen código dramáticamente mejor.
 
-### 4. Lanzar la sesión autónoma de 15 horas
+This gives you `/forge <idea>`, `/forge-status`, `/forge-resume` and `/forge-stop`.
+
+### MCP server (optional)
+
 ```bash
-# Modo recomendado (cero swap de VRAM, máxima estabilidad 15h):
-local-forge run --dir . --hours 15 --continuous --prevent-sleep 2>&1 | tee .forge/run.log
+claude mcp add --scope user local-forge -- python3 ~/src/forge/forge_mcp.py
 ```
 
-*(Opcional — **Modo Híbrido** usando `inkling-2-mini-mlx` solo para planificar el DAG inicial:)*
-1. Cargá `inkling-2-mini-mlx` (`-c 65536 --parallel 1 --gpu max`) y corré `python3 scripts/inkling_proxy.py` en otra terminal.
-2. Corré `local-forge plan --dir . --idea ./IDEA.md --api-url http://127.0.0.1:1235/v1 --model inkling-2-mini-mlx`.
-3. Volvé a cargar `qwen3.8-35b-a3b-distill` (`configs/lmstudio-start.sh`) y lanzá `local-forge run --dir . --hours 15 --continuous --prevent-sleep`.
+Tools: `forge_start`, `forge_status`, `forge_stop`, `forge_resume`.
 
----
+## Use
 
-## Monitoreo durante las 15 horas
+From a chat client:
 
-Desde otra terminal:
+```
+/forge build a URL shortener API in Rust, give it 6 hours
+```
+
+From a terminal, inside the repo you want to build in:
+
 ```bash
-# Ver árbol del DAG, nodos completados, splits y bloqueados
-local-forge status --dir ~/src/mi-nueva-idea
-
-# Seguir el progreso en vivo
-tail -f ~/src/mi-nueva-idea/.forge/progress.md
-
-# Ver los commits atómicos que fue creando
-git -C ~/src/mi-nueva-idea log --oneline -n 25
+local-forge start --here "build a URL shortener API in Rust, give it 6 hours"
+local-forge start --here --dry-run "..."   # show the config it would use and change nothing
+local-forge ps                             # every project: state, progress, dashboard
+local-forge stop <project>
+local-forge resume <project>
 ```
 
----
+Without `--here`, forge creates a new project folder. The dashboard URL is printed at start (port 8765 or the next free port). It shows the task graph, the timeline, tokens per second, the acceptance score and the pipeline signals.
 
-## Cómo compararlo justo contra un modelo frontier (ej. Opus 5.5 one-shot)
+Lower-level commands for manual control:
 
-1. Dale **exactamente el mismo `IDEA.md`** a ambos:
-   * **Local (`local-forge` 15h)**: `local-forge plan` + `local-forge run --hours 15 --continuous --prevent-sleep`.
-   * **Frontier (one-shot)**: pegá el mismo `IDEA.md` en una sesión single-prompt.
-2. Evaluá ambos proyectos con la misma rúbrica:
-   * **¿Compila y levanta a la primera?** (`npm start` / `pytest` / `node --test`)
-   * **Cobertura real de tests** (unitarios + integración + E2E)
-   * **Features completas del MVP + edge cases**
-   * **Estabilidad del contrato Frontend ↔ Backend**
-   * **Historial de commits limpios** y mantenibilidad del código
-   * **Costo**: `\$0` local vs costo de tokens API.
+```bash
+local-forge plan --dir . --idea IDEA.md --stack go
+local-forge run --dir . --hours 15 --continuous --prevent-sleep
+local-forge status --dir .
+```
+
+## Configuration
+
+Everything has a default, so you only set what you need:
+
+| Variable | Default | Use |
+| --- | --- | --- |
+| `FORGE_API_URL` | `http://127.0.0.1:1234/v1` | LLM server for the worker |
+| `FORGE_MODEL` | `qwen3.8-35b-a3b-distill` | Model id on that server |
+| `FORGE_API_KEY` | (none) | Bearer token, if the server needs one |
+| `FORGE_ARCHITECT_API_URL`, `FORGE_ARCHITECT_MODEL`, `FORGE_ARCHITECT_API_KEY` | same as worker | A stronger model for planning, review and QA |
+| `FORGE_HOME` | `~/.local-forge` | Project registry, lessons and bench results |
+
+## Measure changes
+
+```bash
+local-forge bench --stacks go,python --hours 2
+local-forge bench --report
+```
+
+The bench builds every idea in `bench/ideas/` on each stack. It records the acceptance score, blocked tasks, splits, attempts and minutes in `~/.local-forge/bench/results.jsonl`, tagged with the forge commit, so you can compare pipeline versions.
+
+## Tests
+
+```bash
+python3 test_local_forge.py
+```
+
+The suite has 84 checks and needs no LLM: the model calls are scripted.
+
+## Background
+
+forge started inside [local-multiagent-bench](https://github.com/MBerguer/local-multiagent-bench), a benchmark of local models for multi-agent coding on Apple Silicon. That benchmark explains the main choices here: one task at a time with the full GPU, fresh context per task, and tests as the only judge.
+
+## License
+
+MIT
