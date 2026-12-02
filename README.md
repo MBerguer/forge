@@ -37,7 +37,7 @@ flowchart TD
 
 ### 1. Levantar LM Studio optimizado (M3 Max 64 GB)
 ```bash
-bash /Users/mberguer/.gemini/antigravity/scratch/local-multiagent-bench/configs/lmstudio-start.sh
+lms server start
 ```
 *(Carga `qwen3.8-35b-a3b-distill` con `-c 65536 --parallel 1 --gpu max`, `20.43 GiB` en Metal, 100% GPU dedicada).*
 
