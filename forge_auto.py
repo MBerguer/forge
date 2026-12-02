@@ -253,6 +253,8 @@ def doctor(stack_id: str, root: pathlib.Path = PROJECTS_ROOT) -> list[dict]:
     checks.append({"check": f"toolchain {stack_id}", "ok": rc == 0, "detail": (out or err).strip().splitlines()[0][:120] if (out or err).strip() else stack["toolchain"]})
     rc, out, _ = lf.run_sh("git --version", pathlib.Path.home(), timeout=20)
     checks.append({"check": "git", "ok": rc == 0, "detail": out.strip()})
+    rc, out, err = lf.run_sh("python3 --version", pathlib.Path.home(), timeout=20)
+    checks.append({"check": "python3 (acceptance harness)", "ok": rc == 0, "detail": (out or err).strip()})
     root.mkdir(parents=True, exist_ok=True)
     free_gb = shutil.disk_usage(root).free / 1e9
     checks.append({"check": "disk", "ok": free_gb > 2, "detail": f"{free_gb:.0f} GB free in {root}"})
@@ -609,6 +611,91 @@ def cmd_supervise(args) -> int:
     return 0
 
 
+# =========================
+# BENCH: the same ideas on several stacks, so every pipeline change can be measured
+# =========================
+BENCH_IDEAS = HERE / "bench" / "ideas"
+
+
+def bench_metrics(project: pathlib.Path, minutes: float) -> dict:
+    lf = _lf()
+    evs = []
+    p = project / ".forge" / "events.jsonl"
+    if p.exists():
+        for l in p.read_text(encoding="utf-8").splitlines():
+            try:
+                evs.append(json.loads(l))
+            except json.JSONDecodeError:
+                pass
+    tasks = read_json(project / ".forge" / "tasks.json", {}).get("tasks", [])
+    acc = [e for e in evs if e.get("event") == "acceptance"]
+    prog = [e for e in evs if e.get("event") == "acceptance_progress"]
+    diag: dict[str, int] = {}
+    for e in evs:
+        if e.get("event") == "task_diagnosed":
+            diag[e.get("kind", "?")] = diag.get(e.get("kind", "?"), 0) + 1
+    leaves = [t for t in tasks if t.get("status") != "split"]
+    return {
+        "accepted": bool(acc and acc[-1].get("ok")),
+        "acceptance_passed": prog[-1]["passed"] if prog else None,
+        "acceptance_total": prog[-1]["total"] if prog else None,
+        "minutes": round(minutes, 1),
+        "leaves": len(leaves),
+        "done": sum(1 for t in leaves if t.get("status") == "done"),
+        "blocked": sum(1 for t in leaves if t.get("status") == "blocked"),
+        "splits": sum(1 for e in evs if e.get("event") == "task_split"),
+        "attempts": sum(t.get("attempts", 0) for t in leaves),
+        "gate_failed": sum(1 for e in evs if e.get("event") == "gate_failed"),
+        "spec_rounds": sum(1 for e in evs if e.get("event") == "spec_reviewed"),
+        "lessons": sum(1 for e in evs if e.get("event") == "lesson_learned"),
+        "diagnoses": diag,
+    }
+
+
+def print_bench(rows: list[dict]):
+    print(f"{'idea':<18}{'stack':<8}{'ok':<5}{'accept':<9}{'done':<8}{'blocked':<8}{'splits':<7}{'att':<5}{'min':<7}")
+    for r in rows:
+        acc = f"{r['acceptance_passed']}/{r['acceptance_total']}" if r.get("acceptance_total") else "-"
+        print(f"{r['idea']:<18}{r['stack']:<8}{'yes' if r['accepted'] else 'no':<5}{acc:<9}{str(r['done'])+'/'+str(r['leaves']):<8}"
+              f"{r['blocked']:<8}{r['splits']:<7}{r['attempts']:<5}{r['minutes']:<7}")
+
+
+def cmd_bench(args) -> int:
+    lf = _lf()
+    out_dir = pathlib.Path(os.environ.get("FORGE_HOME", pathlib.Path.home() / ".local-forge")) / "bench"
+    results = out_dir / "results.jsonl"
+    if args.report:
+        rows = [json.loads(l) for l in results.read_text().splitlines()] if results.exists() else []
+        last = rows[-1]["run"] if rows else None
+        print_bench([r for r in rows if r["run"] == (args.run or last)])
+        return 0
+    ideas = sorted(pathlib.Path(args.ideas).glob("*.md"))[: args.limit or None]
+    stacks = [s.strip() for s in args.stacks.split(",") if s.strip()]
+    run_id = time.strftime("%Y%m%d-%H%M%S")
+    git_rev = lf.run_sh("git rev-parse --short HEAD", HERE)[1].strip()
+    rows = []
+    for idea in ideas:
+        for stack in stacks:
+            project = out_dir / run_id / f"{idea.stem}-{stack}"
+            project.mkdir(parents=True, exist_ok=True)
+            (project / "IDEA.md").write_text(idea.read_text(encoding="utf-8"), encoding="utf-8")
+            lf.ensure_git(project)
+            lf.save_stack(project, stack)
+            print(f"[bench] {idea.stem} on {stack} ({args.hours} h budget)...", flush=True)
+            t0 = time.time()
+            subprocess.run([sys.executable, str(LF_PATH), "supervise", "--dir", str(project), "--hours", str(args.hours)],
+                           cwd=str(project), stdout=(project / ".forge" / "supervisor.log").open("ab"), stderr=subprocess.STDOUT)
+            row = {"run": run_id, "pipeline": git_rev, "idea": idea.stem, "stack": stack, "dir": str(project),
+                   **bench_metrics(project, (time.time() - t0) / 60)}
+            rows.append(row)
+            with results.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            print_bench([row])
+    print("\n== bench", run_id, "pipeline", git_rev, "==")
+    print_bench(rows)
+    return 0
+
+
 def add_commands(sub):
     p = sub.add_parser("start", help="One prompt: intake, doctor, project folder, dashboard and supervisor")
     p.add_argument("prompt", nargs="*")
@@ -637,6 +724,15 @@ def add_commands(sub):
     p.add_argument("--stack", default="generic")
     p.add_argument("--json", action="store_true")
     p.set_defaults(auto_handler=cmd_doctor)
+
+    p = sub.add_parser("bench", help="Run the bench ideas on several stacks and score the pipeline")
+    p.add_argument("--stacks", default="go,node,python")
+    p.add_argument("--ideas", default=str(BENCH_IDEAS))
+    p.add_argument("--hours", type=float, default=2.0, help="Budget per idea and stack (default: 2)")
+    p.add_argument("--limit", type=int, default=0, help="Only the first N ideas")
+    p.add_argument("--report", action="store_true", help="Print the table of the last bench run (or --run ID)")
+    p.add_argument("--run", default=None)
+    p.set_defaults(auto_handler=cmd_bench)
 
     p = sub.add_parser("supervise", help="(internal) own a project for its whole budget")
     p.add_argument("--dir", required=True)

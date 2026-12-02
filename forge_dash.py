@@ -377,7 +377,11 @@ function renderHero(s,m,H){
     (s.run_state==='finished'
       ? {k:'Run', v:'listo', sub:`terminó en ${f(s.run.finished_min,1)} min`, series:hp, color:C.blue, fmt:v=>`${v}`}
       : {k:'ETA restante', v: e.eta_seconds!=null? fmtDur(e.eta_seconds):'–', sub: e.eta_seconds!=null? `hasta ${fmtDur(e.eta_high_seconds)}`: (s.run_state==='stopped'?'run detenido':'esperando nodos'), series:hp, color:C.blue, fmt:v=>`${v}`}),
-    {k:'Nodos / hora', v:f(tp.nodes_per_hour,1), sub:`${tp.done_last_hour} en la última hora`, series:hd, color:C.teal, fmt:v=>f(v,1)},
+    (()=>{ const pr=(m.pipeline&&m.pipeline.acceptance_progress)||[], last=pr.at(-1);
+      return last&&last.total
+        ? {k:'Aceptación', v:`${last.passed}<small>/${last.total}</small>`, sub:`tests de caja negra · ${Math.round(100*last.passed/last.total)}%`,
+           series:pr.map(p=>p.total?100*p.passed/p.total:0), color:C.teal, fmt:v=>`${Math.round(v)}%`}
+        : {k:'Nodos / hora', v:f(tp.nodes_per_hour,1), sub:`${tp.done_last_hour} en la última hora`, series:hd, color:C.teal, fmt:v=>f(v,1)}; })(),
     {k:'Verify pasa', v: vr==null?'–':`${Math.round(vr)}<small>%</small>`, sub:`${m.series.verify.length} corridas`, series:vSeries.length>1?vSeries:[0,0], color:C.ok, fmt:v=>`${Math.round(v)}%`},
     {k:'Nodo promedio', v: fmtDur(tp.avg_node_seconds_recent5), sub:'últimos 5 nodos', series:m.timeline.filter(b=>b.status==='done').map(b=>b.seconds), color:C.amber, fmt:v=>fmtDur(v)},
   ];
@@ -501,12 +505,14 @@ function renderTab(s,m){
     const acc=(p.acceptance||[]).map(a=>`<span class="chip ${a.ok?'ok':'bad'}">ronda ${a.round} · ${a.ok?'pasa':'falla'}</span>`).join('');
     const es=se.early_stop_turns||[];
     const kp=[[p.gate_failed||0,'gate falló'],[se.early_stops||0,'cortes tempranos'],[es.length?f(avg(es),1):'–','turno medio de corte'],
-              [ev.verify_repaired||0,'verify reparados'],[ev.split||0,'divisiones'],[ev.rewritten||0,'reescrituras']];
+              [ev.verify_repaired||0,'verify reparados'],[ev.split||0,'divisiones'],[ev.rewritten||0,'reescrituras'],
+              [p.qa_tests||0,'tests de QA'],[(p.spec_reviews||[]).length,'revisiones de spec'],[(p.lessons||[]).length,'lecciones nuevas']];
     const dg=Object.fromEntries(Object.entries(p.diagnoses||{}).map(([k,v])=>[DIAG_ES[k]||k,v]));
     const hist=(obj,col)=>{ const en=Object.entries(obj); const mx=Math.max(...en.map(e=>e[1]),1); return en.length? en.map(([k,v])=>`<div class="r"><span>${esc(k)}</span><div class="t"><div style="width:${(v/mx*100).toFixed(1)}%;background:${col}"></div></div><span class="num" style="text-align:right">${v}</span></div>`).join('') : '<div class="empty">sin fallos diagnosticados</div>'; };
     b.innerHTML=`<div class="chips"><span class="chip">stack · ${esc(ps.stack||'–')}</span><span class="chip">ronda de arreglos · ${ps.fix_round||0}</span>${acc||'<span class="chip">aceptación · pendiente</span>'}</div>
       <div class="kpis">${kp.map(([n,l])=>`<div><div class="n">${n}</div><div class="l">${l}</div></div>`).join('')}</div>
       <div class="sub3">Diagnóstico de fallos</div><div class="hist" style="margin-bottom:18px">${hist(dg,C.rose)}</div>
+      ${(p.lessons||[]).length?`<div class="sub3">Lecciones de este run</div><pre style="margin-bottom:18px">${esc(p.lessons.map(x=>'· '+x).join('\n'))}</pre>`:''}
       <div class="sub3">Smoke test</div><pre>${esc(ps.smoke_cmd||'sin smoke_cmd declarado')}</pre>`;
   } else if(TAB==='tree'){
     const pipOf=n=>{ const a=Math.min(n.attempts,3); let h=''; for(let i=1;i<=3;i++){ const cls=i<=a?(n.status==='done'?'ok':(n.status==='blocked'?'fail':'on')):''; h+=`<i class="${cls}"></i>`; } return `<span class="pips">${h}</span>`; };
@@ -517,15 +523,22 @@ function renderTab(s,m){
        <td>${esc(n.title.slice(0,70))}${n.repaired?'<span class="tag">verify reparado</span>':''}${n.rewritten?'<span class="tag">reescrito</span>':''}</td></tr>`).join('')+'</table>';
   } else if(TAB==='events'){
     const EVCOL={task_started:C.amber,task_done:C.ok,task_blocked:C.bad,task_split:C.split,task_rewritten:C.rose,verify_repaired:C.teal,plan_created:C.blue,milestone_expanded:C.blue,
-      task_diagnosed:C.rose,gate_failed:C.bad,acceptance:C.white,fix_planned:C.amber};
+      task_diagnosed:C.rose,gate_failed:C.bad,acceptance:C.white,fix_planned:C.amber,spec_reviewed:C.blue,acceptance_written:C.teal,
+      acceptance_progress:C.teal,lesson_learned:C.amber,acceptance_tests_revised:C.rose,run_finished:C.white,milestone_complete:C.ok};
     const EVLBL={task_started:'arranca',task_done:'terminado',task_blocked:'bloqueado',task_split:'dividido',task_rewritten:'reescrito',verify_repaired:'verify reparado',plan_created:'plan creado',milestone_expanded:'nuevo hito',
-      task_diagnosed:'diagnóstico',gate_failed:'gate falló',acceptance:'aceptación',fix_planned:'ronda de arreglos'};
+      task_diagnosed:'diagnóstico',gate_failed:'gate falló',acceptance:'aceptación',fix_planned:'ronda de arreglos',spec_reviewed:'spec revisada',
+      acceptance_written:'QA escribió tests',acceptance_progress:'tests de aceptación',lesson_learned:'lección aprendida',
+      acceptance_tests_revised:'QA corrigió tests',run_finished:'run terminado',milestone_complete:'proyecto completo'};
     const ev=s.events.slice().reverse().slice(0,30);
     b.innerHTML= ev.length? ev.map(e=>{
       let id=e.id||(e.children? e.parent+' → '+e.children.join(', '):e.parent)||'';
       if(e.event==='task_diagnosed') id+=' · '+(DIAG_ES[e.kind]||e.kind);
       if(e.event==='acceptance') id=(e.ok?'OK':'FALLA')+' · ronda '+(e.round||0);
       if(e.event==='fix_planned') id='ronda '+e.round+' · '+e.count+' tareas';
+      if(e.event==='acceptance_progress') id=`${e.passed}/${e.total} · ${e.id}`;
+      if(e.event==='spec_reviewed') id= e.issues? `${e.issues} problemas` : 'aprobada';
+      if(e.event==='acceptance_written') id=`${e.tests} tests`;
+      if(e.event==='lesson_learned') id=(e.lesson||'').slice(0,60);
       return `<div class="ev"><span class="t mono">${esc((e.ts||'').slice(11,19))}</span><span class="d" style="background:${EVCOL[e.event]||C.pend}"></span><div><span>${esc(EVLBL[e.event]||e.event)}</span> <span class="n mono">${esc(id)}</span></div></div>`;}).join('') : '<div class="empty">sin eventos</div>';
   } else if(TAB==='hist'){
     const hist=(obj,col,lab)=>{ const en=Object.entries(obj); const mx=Math.max(...en.map(e=>e[1]),1); return en.length? en.map(([k,v])=>`<div class="r"><span>${lab(k)}</span><div class="t"><div style="width:${(v/mx*100).toFixed(1)}%;background:${col}"></div></div><span class="num" style="text-align:right">${v}</span></div>`).join('') : '<div class="empty">–</div>'; };

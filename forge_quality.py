@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""
+forge_quality: pieces that judge the product from the outside, plus memory across runs.
+
+- Acceptance harness: black-box tests in acceptance/, written by a separate QA role before any code exists.
+  They talk to the app only through its run_cmd (HTTP on $PORT) or its CLI, so they work for every stack.
+  The harness is plain Python stdlib and is written by the pipeline, never by a model.
+- Acceptance runner: runs those tests and counts passed / total. A skip counts as not passed.
+- Lessons: one-line, stack-wide lessons learned when a node failed and then passed. They feed later plans
+  and workers, in this project and in the next ones.
+
+No dependency on local_forge, so it can be imported from anywhere.
+"""
+
+import json
+import os
+import pathlib
+import re
+import signal
+import subprocess
+
+ACCEPT_DIR = "acceptance"
+HARNESS_NAME = "_forge_harness.py"
+FORGE_HOME = pathlib.Path(os.environ.get("FORGE_HOME", pathlib.Path.home() / ".local-forge"))
+
+HARNESS = r'''"""
+Black-box acceptance harness, written by local-forge (do not edit: workers cannot own files in acceptance/).
+
+Tests reach the app only from the outside:
+  - HTTP: AppTest starts the app with run_cmd from .forge/gate.json, on a free $PORT, with its own
+    DATA_DIR and DB_PATH in a temp folder, waits for the port, and stops it after the class.
+  - CLI: run_cli("args") runs cli_cmd from .forge/gate.json and returns (exit code, output).
+
+    from _forge_harness import AppTest, run_cli
+    class Looks(AppTest):
+        def test_create(self):
+            status, body = self.app.post("/api/looks", {"type": "unas", "date": "2026-01-01"})
+            self.assertEqual(status, 200)
+"""
+import json, os, pathlib, shlex, socket, subprocess, tempfile, time, unittest, urllib.error, urllib.request, uuid, signal
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def _gate():
+    try:
+        return json.loads((ROOT / ".forge" / "gate.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+RUN_CMD = os.environ.get("FORGE_RUN_CMD") or _gate().get("run_cmd", "")
+CLI_CMD = os.environ.get("FORGE_CLI_CMD") or _gate().get("cli_cmd", "")
+
+
+def _free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class App:
+    def __init__(self):
+        self.port = _free_port()
+        self.tmp = tempfile.mkdtemp(prefix="forge-accept-")
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.proc = None
+        self.log = pathlib.Path(self.tmp) / "app.log"
+
+    def start(self, timeout=180):
+        if not RUN_CMD:
+            raise RuntimeError("no run_cmd in .forge/gate.json: the app declares no way to start")
+        env = {**os.environ, "PORT": str(self.port), "DATA_DIR": self.tmp, "DB_PATH": os.path.join(self.tmp, "app.db")}
+        self.proc = subprocess.Popen(RUN_CMD, shell=True, cwd=str(ROOT), env=env, stdout=self.log.open("wb"),
+                                     stderr=subprocess.STDOUT, start_new_session=True)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"app exited with {self.proc.returncode} before listening:\n{self.tail()}")
+            try:
+                with socket.create_connection(("127.0.0.1", self.port), timeout=1):
+                    return
+            except OSError:
+                time.sleep(0.5)
+        self.stop()
+        raise RuntimeError(f"app did not listen on $PORT={self.port} within {timeout}s:\n{self.tail()}")
+
+    def tail(self, n=20):
+        try:
+            return "\n".join(self.log.read_text(errors="ignore").splitlines()[-n:])
+        except OSError:
+            return ""
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(self.proc.pid), signal.SIGTERM)
+                self.proc.wait(timeout=10)
+            except Exception:
+                try:
+                    os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+                except Exception:
+                    pass
+
+    def request(self, method, path, body=None, headers=None, raw=None, timeout=30):
+        """Returns (status, body). body is parsed JSON when the response is JSON, else bytes."""
+        data, hdrs = raw, dict(headers or {})
+        if body is not None:
+            data = json.dumps(body).encode()
+            hdrs.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(self.base + path, data=data, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, self._parse(r.read(), r.headers.get("Content-Type", ""))
+        except urllib.error.HTTPError as e:
+            return e.code, self._parse(e.read(), e.headers.get("Content-Type", ""))
+
+    @staticmethod
+    def _parse(content, ctype):
+        if "json" in (ctype or ""):
+            try:
+                return json.loads(content or b"null")
+            except ValueError:
+                return content
+        return content
+
+    def get(self, path, **kw):
+        return self.request("GET", path, **kw)
+
+    def post(self, path, body=None, **kw):
+        return self.request("POST", path, body, **kw)
+
+    def put(self, path, body=None, **kw):
+        return self.request("PUT", path, body, **kw)
+
+    def patch(self, path, body=None, **kw):
+        return self.request("PATCH", path, body, **kw)
+
+    def delete(self, path, **kw):
+        return self.request("DELETE", path, **kw)
+
+    def upload(self, path, field, filename, content, content_type="application/octet-stream", fields=None):
+        boundary = uuid.uuid4().hex
+        parts = []
+        for k, v in (fields or {}).items():
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; filename="{filename}"\r\n'
+                     f"Content-Type: {content_type}\r\n\r\n".encode() + content + b"\r\n")
+        parts.append(f"--{boundary}--\r\n".encode())
+        return self.request("POST", path, raw=b"".join(parts),
+                            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+
+
+class AppTest(unittest.TestCase):
+    """One running app per test class. Never skip: if the app cannot start, every test fails."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = App()
+        cls.app.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.app.stop()
+
+
+def run_cli(args="", input_text=None, timeout=60):
+    if not CLI_CMD:
+        raise RuntimeError("no cli_cmd in .forge/gate.json")
+    tmp = tempfile.mkdtemp(prefix="forge-cli-")
+    env = {**os.environ, "DATA_DIR": tmp, "DB_PATH": os.path.join(tmp, "app.db")}
+    p = subprocess.run(f"{CLI_CMD} {args}", shell=True, cwd=str(ROOT), env=env, input=input_text,
+                       capture_output=True, text=True, timeout=timeout)
+    return p.returncode, (p.stdout or "") + (p.stderr or "")
+'''
+
+
+def install_harness(root: pathlib.Path) -> pathlib.Path:
+    d = root / ACCEPT_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / HARNESS_NAME
+    p.write_text(HARNESS, encoding="utf-8")
+    return p
+
+
+def acceptance_files(root: pathlib.Path) -> list[pathlib.Path]:
+    d = root / ACCEPT_DIR
+    return sorted(d.glob("test_*.py")) if d.is_dir() else []
+
+
+def parse_unittest(out: str) -> dict:
+    m = re.search(r"Ran (\d+) tests?", out)
+    total = int(m.group(1)) if m else 0
+    bad = 0
+    m2 = re.search(r"FAILED \(([^)]*)\)", out)
+    if m2:
+        for k, v in re.findall(r"(failures|errors|skipped|unexpected successes)=(\d+)", m2.group(1)):
+            bad += int(v)
+    else:
+        m3 = re.search(r"OK \(skipped=(\d+)", out)
+        if m3:
+            bad += int(m3.group(1))  # a skipped acceptance test did not prove anything
+    if total == 0 and re.search(r"Error|Traceback", out):
+        return {"total": 0, "passed": 0, "import_error": True}
+    return {"total": total, "passed": max(0, total - bad), "import_error": False}
+
+
+def run_acceptance(root: pathlib.Path, timeout: int = 1200) -> dict:
+    """Run every acceptance test. ok is False when any test fails, errors, skips, or does not load."""
+    files = acceptance_files(root)
+    if not files:
+        return {"ok": True, "present": False, "passed": 0, "total": 0, "out": ""}
+    if not (root / ACCEPT_DIR / HARNESS_NAME).exists():
+        install_harness(root)
+    cmd = ["python3", "-m", "unittest", "discover", "-s", ACCEPT_DIR, "-p", "test_*.py", "-t", ACCEPT_DIR]
+    p = subprocess.Popen(cmd, cwd=str(root), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    try:
+        out, _ = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        out = (p.communicate()[0] or "") + f"\nTIMEOUT: acceptance exceeded {timeout}s"
+    r = parse_unittest(out or "")
+    ok = p.returncode == 0 and r["total"] > 0 and r["passed"] == r["total"]
+    return {"ok": ok, "present": True, "passed": r["passed"], "total": r["total"],
+            "import_error": r["import_error"], "out": (out or "")[-3000:]}
+
+
+# =========================
+# LESSONS (memory across runs, per stack)
+# =========================
+MAX_LESSONS = 40
+
+
+def lessons_path(stack_id: str) -> pathlib.Path:
+    home = pathlib.Path(os.environ.get("FORGE_HOME", pathlib.Path.home() / ".local-forge"))
+    return home / "lessons" / f"{stack_id}.md"
+
+
+def load_lessons(stack_id: str, n: int = 12) -> list[str]:
+    p = lessons_path(stack_id)
+    if not p.exists():
+        return []
+    items = [l[2:].strip() for l in p.read_text(encoding="utf-8").splitlines() if l.startswith("- ")]
+    return items[-n:]
+
+
+def add_lesson(stack_id: str, text: str) -> bool:
+    text = " ".join((text or "").split())[:300]
+    if len(text) < 15:
+        return False
+    p = lessons_path(stack_id)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    items = [l[2:].strip() for l in p.read_text(encoding="utf-8").splitlines() if l.startswith("- ")] if p.exists() else []
+    norm = lambda s: re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+    if any(norm(text) == norm(i) for i in items):
+        return False
+    items = (items + [text])[-MAX_LESSONS:]
+    p.write_text(f"# Lessons for {stack_id}\n\n" + "\n".join(f"- {i}" for i in items) + "\n", encoding="utf-8")
+    return True
+
+
+def lessons_block(stack_id: str) -> str:
+    items = load_lessons(stack_id)
+    return ("Lessons from earlier runs on this stack (follow them):\n" + "\n".join(f"- {i}" for i in items)) if items else ""

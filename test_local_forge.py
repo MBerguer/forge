@@ -2,6 +2,8 @@
 Run: python3 test_local_forge.py"""
 import importlib.util, pathlib
 HERE = pathlib.Path(__file__).resolve().parent
+import os as _os0, tempfile as _tf0
+_os0.environ["FORGE_HOME"] = _tf0.mkdtemp()  # tests never touch the real registry or lessons
 spec = importlib.util.spec_from_file_location("lf", HERE / "local_forge.py")
 lf = importlib.util.module_from_spec(spec); spec.loader.exec_module(lf)
 import tempfile
@@ -221,6 +223,97 @@ subprocess.run("git init -q && mkdir .forge && echo v1 > .forge/tasks.json && ec
 (R2 / ".forge" / "tasks.json").write_text("v2"); (R2 / "a.txt").write_text("changed")
 lf.git_rollback_working_tree(R2)
 check("rollback reverts code, keeps .forge", (R2 / "a.txt").read_text().strip() == "a" and (R2 / ".forge" / "tasks.json").read_text() == "v2")
+
+# ---- quality layer: black-box harness against a real app, lessons, QA writer, plan review, proactive split
+import forge_quality as fq
+AP = pathlib.Path(tempfile.mkdtemp())
+(AP / ".forge").mkdir()
+(AP / "app.py").write_text(
+    "import json, os, http.server\n"
+    "store = os.path.join(os.environ.get('DATA_DIR', '.'), 'items.json')\n"
+    "class H(http.server.BaseHTTPRequestHandler):\n"
+    "    def log_message(self, *a): pass\n"
+    "    def _send(self, code, obj):\n"
+    "        b = json.dumps(obj).encode(); self.send_response(code); self.send_header('Content-Type', 'application/json'); self.end_headers(); self.wfile.write(b)\n"
+    "    def do_GET(self):\n"
+    "        items = json.load(open(store)) if os.path.exists(store) else []\n"
+    "        self._send(200, {'ok': True, 'data': items})\n"
+    "    def do_POST(self):\n"
+    "        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))\n"
+    "        if 'title' not in body: return self._send(400, {'ok': False})\n"
+    "        items = json.load(open(store)) if os.path.exists(store) else []\n"
+    "        items.append(body); json.dump(items, open(store, 'w')); self._send(200, {'ok': True, 'data': body})\n"
+    "http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), H).serve_forever()\n")
+(AP / ".forge" / "gate.json").write_text(_json.dumps({"run_cmd": "python3 app.py"}))
+fq.install_harness(AP)
+(AP / "acceptance" / "test_items.py").write_text(
+    "from _forge_harness import AppTest\n"
+    "class Items(AppTest):\n"
+    "    def test_create_and_list(self):\n"
+    "        s, b = self.app.post('/api/items', {'title': 'a'}); self.assertEqual(s, 200)\n"
+    "        s, b = self.app.get('/api/items'); self.assertEqual(b['data'][0]['title'], 'a')\n"
+    "    def test_missing_title_is_400(self):\n"
+    "        s, b = self.app.post('/api/items', {}); self.assertEqual(s, 400)\n")
+ar = fq.run_acceptance(AP)
+check("harness: real app passes 2/2", ar["ok"] and ar["passed"] == 2 and ar["total"] == 2)
+(AP / "acceptance" / "test_more.py").write_text(
+    "import unittest\nfrom _forge_harness import AppTest\nclass More(AppTest):\n"
+    "    def test_wrong(self):\n        s, b = self.app.get('/api/items'); self.assertEqual(s, 201)\n"
+    "    @unittest.skip('later')\n    def test_skipped(self):\n        pass\n")
+ar = fq.run_acceptance(AP)
+check("harness: a failure and a skip both count as not passed", not ar["ok"] and ar["total"] == 4 and ar["passed"] == 2)
+(AP / ".forge" / "gate.json").write_text(_json.dumps({"run_cmd": "python3 -c 'import sys; sys.exit(3)'"}))
+ar = fq.run_acceptance(AP)
+check("harness: app that cannot start fails every test", not ar["ok"] and ar["passed"] == 0)
+check("lessons: add, dedupe, load", fq.add_lesson("go", "Always close http response bodies with defer.")
+      and not fq.add_lesson("go", "always close HTTP response bodies, with defer") and fq.load_lessons("go") == ["Always close http response bodies with defer."])
+check("validate: tasks cannot own acceptance/", lf.validate_plan_tasks([{"id": "T1", "files_owned": ["acceptance/test_x.py"], "verify_cmd": "go test ./x/..."}], "go"))
+
+# full plan with scripted roles: architect plans, reviewer sends it back once, architect fixes, QA writes tests
+PL = pathlib.Path(tempfile.mkdtemp())
+plan_v = {"spec_md": "# S", "contract_md": "GET /api/items", "run_cmd": "python3 app.py", "cli_cmd": "", "smoke_cmd": "",
+          "tasks": [{"id": "T1", "title": "server", "description": "d", "depends_on": [], "files_owned": ["app.py", "tests/test_app.py"],
+                     "verify_cmd": "python3 -m pytest -q tests/test_app.py", "complexity": 9}]}
+calls2 = {"plan": 0, "review": 0, "qa": 0, "split": 0}
+bad_qa = {"files": [{"path": "acceptance/test_api.py", "content": "def broken(:\n"}]}
+good_qa = {"files": [{"path": "acceptance/test_api.py", "content": "from _forge_harness import AppTest\nclass A(AppTest):\n    def test_list(self):\n        s, b = self.app.get('/api/items')\n        self.assertEqual(s, 200)\n"}]}
+def roles(api_url, model, messages, tools=None, max_tokens=0, retries=0):
+    sysm = messages[0]["content"]
+    if "strict reviewer" in sysm:
+        calls2["review"] += 1
+        return {"content": _json.dumps({"issues": ["The idea asks for search and no task builds it."] if calls2["review"] == 1 else []})}, "stop", {}, 0.0
+    if "QA engineer" in sysm:
+        calls2["qa"] += 1
+        return {"content": _json.dumps(bad_qa if calls2["qa"] == 1 else good_qa)}, "stop", {}, 0.0
+    if "Decomposition Specialist" in sysm:
+        calls2["split"] += 1
+        return {"content": _json.dumps([{"title": "a", "description": "a", "files_owned": ["app.py"], "verify_cmd": "python3 -m pytest -q tests"},
+                                        {"title": "b", "description": "b", "files_owned": ["tests/test_app.py"], "verify_cmd": "python3 -m pytest -q tests"}])}, "stop", {}, 0.0
+    calls2["plan"] += 1
+    return {"content": _json.dumps(plan_v)}, "stop", {}, 0.0
+lf.call_llm = roles
+lf.run_plan(PL, "x", "m", "# Items\nA list of items with search.", stack_override="python")
+evs2 = [_json.loads(l) for l in (PL / ".forge" / "events.jsonl").read_text().splitlines()]
+check("plan review: sent back once, accepted on the second try", calls2["plan"] == 2 and [e["issues"] for e in evs2 if e["event"] == "spec_reviewed"] == [1, 0])
+check("QA: retried a broken file, wrote a valid test", calls2["qa"] == 2 and (PL / "acceptance" / "test_api.py").exists() and (PL / "acceptance" / "_forge_harness.py").exists())
+check("gate.json keeps run_cmd", lf.load_gate(PL).get("run_cmd") == "python3 app.py")
+check("plan keeps complexity", lf.load_tasks(PL)["tasks"][0]["complexity"] == 9)
+# proactive split: run_loop splits the complexity-9 task before any worker turn
+def roles_then_stop(api_url, model, messages, tools=None, max_tokens=0, retries=0):
+    if tools:
+        raise RuntimeError("stop after split")  # we only want to see the split happen first
+    return roles(api_url, model, messages, tools, max_tokens, retries)
+lf.call_llm = roles_then_stop
+try:
+    lf.run_loop(PL, "x", "m", "m", max_hours=0.05, max_depth=2, continuous=False)
+except RuntimeError:
+    pass
+st2 = lf.load_tasks(PL)["tasks"]
+check("proactive split before any attempt", calls2["split"] == 1 and st2[0]["status"] == "split" and st2[0]["attempts"] == 0 and len(st2) == 3)
+
+# bench scoring reads a finished project
+bm = fa.bench_metrics(PL, 12.3)
+check("bench metrics: counts splits and spec rounds", bm["splits"] == 1 and bm["spec_rounds"] == 2 and bm["minutes"] == 12.3 and bm["accepted"] is False)
 
 # MCP handshake and a status call
 mcp = subprocess.Popen([_sys.executable, str(HERE / "forge_mcp.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)

@@ -28,6 +28,7 @@ import urllib.error
 import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
@@ -160,7 +161,7 @@ STACKS = {
         "verify_example": "python -m compileall -q src/store.py && python -m pytest -q tests/test_store.py",
         "gate": [
             ("python -m compileall -q .", _has("pyproject.toml", "requirements.txt", "setup.py")),
-            ("python -m pytest -q; r=$?; [ $r -eq 0 ] || [ $r -eq 5 ]", _python_tests),  # pytest exit 5 = no tests collected
+            ("python -m pytest -q --ignore=acceptance; r=$?; [ $r -eq 0 ] || [ $r -eq 5 ]", _python_tests),  # pytest exit 5 = no tests collected
         ],
         "test_runner": r"pytest|-m unittest",
         "toolchain": "python3 --version && python3 -m pytest --version",
@@ -194,6 +195,15 @@ TEST_RULE = (
     "with the stack's test runner. Never verify with inline one-liners (node -e, python -c) or with existence checks "
     "(grep, test -f, ls, cat). Tests stay in the repo, so later tasks cannot silently break earlier ones. "
     "Each test file is isolated: it creates its own temporary database, files, and ports, and cleans them up."
+)
+
+
+# Applies to every stack. The QA role writes black-box tests against these commands before any code exists.
+SERVER_RULE = (
+    "If the product is a server, run_cmd starts it in the foreground, listens on the port in $PORT, and keeps all its data "
+    "under $DATA_DIR (database file at $DB_PATH when set). If the product is a CLI, cli_cmd runs it. Black-box acceptance "
+    "tests use these commands, so CONTRACT.md documents every route, payload, and status code exactly. "
+    "No task creates or edits files under acceptance/: a separate QA role owns that folder."
 )
 
 
@@ -250,11 +260,23 @@ def gate_file(root: pathlib.Path) -> pathlib.Path:
     return forge_dir(root) / "gate.json"
 
 
+def load_gate(root: pathlib.Path) -> dict:
+    try:
+        return json.loads(gate_file(root).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_gate_fields(root: pathlib.Path, **fields):
+    """gate.json holds the Architect's smoke_cmd, run_cmd and cli_cmd. Empty values never erase a saved one."""
+    data = load_gate(root)
+    data.update({k: str(v).strip() for k, v in fields.items() if v and str(v).strip()})
+    gate_file(root).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
 def save_smoke_cmd(root: pathlib.Path, cmd: str):
     """The Architect's smoke command is stored per project. It is optional and empty when no entry point applies."""
-    cmd = (cmd or "").strip()
-    if cmd:
-        gate_file(root).write_text(json.dumps({"smoke_cmd": cmd}, indent=2) + "\n", encoding="utf-8")
+    save_gate_fields(root, smoke_cmd=cmd)
 
 
 def load_smoke_cmd(root: pathlib.Path) -> str:
@@ -571,6 +593,9 @@ def validate_plan_tasks(tasks: list[dict], stack_id: str = "generic") -> list[st
     runner = STACKS.get(stack_id, {}).get("test_runner")
     for t in tasks:
         vc = (t.get("verify_cmd") or "").strip()
+        owned_accept = [f for f in (t.get("files_owned") or []) if str(f).lstrip("./").startswith("acceptance/")]
+        if owned_accept:
+            issues.append(f"{t['id']}: owns {', '.join(owned_accept)}. The acceptance/ folder belongs to the QA role; tasks never edit it.")
         if vc in ("", "true", ":"):
             issues.append(f"{t['id']}: verify_cmd is empty or trivial. It must call the toolchain's real check.")
         elif is_weak_verify(vc):
@@ -708,6 +733,8 @@ def run_plan(root: pathlib.Path, api_url: str, model: str, idea_text: str, stack
         '  "contract_md": string (exact shared API routes, JSON payloads, status enums, exported functions, file paths),\n'
         '  "smoke_cmd": string (optional). One shell command that starts the product the way a user would, calls one real entry point, '
         'prints the result, and exits. Use "" when the project has no runnable entry point yet.\n'
+        '  "run_cmd": string. Shell command that starts the server in the foreground on $PORT (e.g. "go run ./cmd/server"). "" for a CLI.\n'
+        '  "cli_cmd": string. Shell command that runs the CLI, arguments are appended. "" for a server.\n'
         '  "tasks": array of 4 to 10 ATOMIC, sequentially ordered tasks. Each task MUST have:\n'
         '    - "id": "T1", "T2", ...\n'
         '    - "title": short imperative title\n'
@@ -716,11 +743,14 @@ def run_plan(root: pathlib.Path, api_url: str, model: str, idea_text: str, stack
         '    - "files_owned": list of relative file paths this task creates/edits\n'
         '    - "verify_cmd": a fast, deterministic shell command executed directly in the project root returning exit 0 ONLY if this task works '
         f'(e.g. "{stack["verify_example"]}"). NEVER use `cd /tmp && cp ...` or commands that hang/listen forever.\n'
+        '    - "complexity": 1 to 10, how hard this task is for a small local model working alone\n'
         "CRITICAL RULES:\n"
+        f"- Product interface: {SERVER_RULE}\n"
         "- Prefer zero external dependencies or standard toolchains already installed.\n"
         f"- Stack rules ({stack['id']}): {stack['rules']}\n"
         f"- Tests: {TEST_RULE}\n"
         "- Keep each task small enough for a focused local coding worker with a fresh 4K-token context."
+        + (f"\n- {fq.lessons_block(stack['id'])}" if fq.lessons_block(stack["id"]) else "")
     )
     user_prompt = (
         f"Project Idea:\n{idea_text}\n\n"
@@ -731,12 +761,20 @@ def run_plan(root: pathlib.Path, api_url: str, model: str, idea_text: str, stack
     print(f"[forge:plan] Calling Architect ({model})...", flush=True)
     usage, dt = {}, 0.0
     tasks, issues = [], []
+    plan = {}
     for plan_try in range(1, 4):
         prompt = user_prompt
         if issues:
-            prompt += "\n\nYour previous plan had these verify_cmd problems, fix them all:\n- " + "\n- ".join(issues)
+            prompt += "\n\nYour previous plan had these problems, fix them all:\n- " + "\n- ".join(issues)
         msg, _, usage, dt = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": prompt}], max_tokens=8192)
-        plan = extract_json_block(msg.get("content") or "")
+        try:
+            cand = extract_json_block(msg.get("content") or "")
+        except Exception:
+            cand = None
+        if not isinstance(cand, dict) or not cand.get("tasks") or not cand.get("spec_md") or not cand.get("contract_md"):
+            issues = ["Return ONE JSON object with spec_md, contract_md, run_cmd, cli_cmd, smoke_cmd and a non-empty tasks array."]
+            continue
+        plan = cand
         tasks = [{
             "id": raw["id"],
             "title": raw["title"],
@@ -744,25 +782,184 @@ def run_plan(root: pathlib.Path, api_url: str, model: str, idea_text: str, stack
             "depends_on": raw.get("depends_on") or [],
             "files_owned": raw.get("files_owned") or [],
             "verify_cmd": raw.get("verify_cmd") or "true",
+            "complexity": _int(raw.get("complexity")),
             "depth": 0,
             "status": "pending",
             "attempts": 0,
             "max_attempts": 3,
-        } for raw in plan.get("tasks", [])]
+        } for raw in plan.get("tasks", []) if isinstance(raw, dict) and raw.get("id") and raw.get("title")]
         issues = validate_plan_tasks(tasks, stack["id"])
-        if not issues:
+        if issues:
+            append_progress(root, f"Plan try {plan_try} rejected by static checks: {'; '.join(issues)[:300]}")
+            continue
+        try:
+            review = review_plan(api_url, model, idea_text, plan, tasks, stack)
+        except Exception as e:
+            print(f"[forge:plan] plan review failed, keeping the plan: {e}", flush=True)
+            review = []
+        log_event(root, "spec_reviewed", {"try": plan_try, "issues": len(review)})
+        if not review or plan_try == 3:
             break
-        append_progress(root, f"Plan try {plan_try} rejected by static checks: {'; '.join(issues)[:300]}")
+        issues = [f"Reviewer: {x}" for x in review]
+        append_progress(root, f"Plan try {plan_try} sent back by the reviewer: {'; '.join(review)[:300]}")
+    if not tasks or not plan:
+        raise RuntimeError("the Architect did not produce a usable plan in 3 tries")
 
     (fdir / "SPEC.md").write_text(plan["spec_md"], encoding="utf-8")
     (fdir / "CONTRACT.md").write_text(plan["contract_md"], encoding="utf-8")
 
     save_tasks(root, {"milestone": 1, "tasks": tasks})
-    save_smoke_cmd(root, plan.get("smoke_cmd", ""))
+    save_gate_fields(root, smoke_cmd=plan.get("smoke_cmd", ""), run_cmd=plan.get("run_cmd", ""), cli_cmd=plan.get("cli_cmd", ""))
     log_event(root, "plan_created", {"model": model, "dt_s": dt, "task_count": len(tasks), "usage": usage})
     append_progress(root, f"Architect ({model}) created plan with {len(tasks)} atomic tasks in {dt}s.")
     git_commit_all(root, f"forge(plan): SPEC, CONTRACT, and {len(tasks)}-task DAG")
     print(f"[forge:plan] Created {len(tasks)} tasks in {dt}s -> .forge/tasks.json", flush=True)
+    # QA writes black-box acceptance tests before any code exists. A failure here never blocks the build.
+    try:
+        write_acceptance_tests(root, api_url, model, stack, idea_text)
+    except Exception as e:
+        append_progress(root, f"QA could not write acceptance tests: {e}")
+        print(f"[forge:qa] skipped: {e}", flush=True)
+
+
+def _int(v) -> int:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
+
+
+def review_plan(api_url: str, model: str, idea_text: str, plan: dict, tasks: list[dict], stack: dict) -> list[str]:
+    """An independent read of the plan against the idea. Returns real problems only; empty means sound."""
+    sys_prompt = (
+        "You are a strict reviewer of an implementation plan made by another architect. Compare it with the product idea.\n"
+        'Output ONLY JSON: {"issues": ["one sentence per problem"]}. Report only real problems:\n'
+        "- a feature or goal in the idea that no task builds\n"
+        "- a contradiction between SPEC, CONTRACT and tasks (names, routes, files)\n"
+        "- a server product without run_cmd, or a CLI without cli_cmd\n"
+        "- a task too big for one small model, or tasks out of dependency order\n"
+        'Return {"issues": []} when the plan is sound. Never ask for polish or extra features.'
+    )
+    summary = "\n".join(f"{t['id']} [{t['complexity']}/10] {t['title']} | files: {', '.join(t['files_owned'])} | deps: {t['depends_on']}"
+                        for t in tasks)
+    user = (f"IDEA:\n{idea_text[:4000]}\n\nSPEC:\n{plan.get('spec_md', '')[:3000]}\n\nCONTRACT:\n{plan.get('contract_md', '')[:3000]}\n\n"
+            f"run_cmd: {plan.get('run_cmd') or '(none)'} | cli_cmd: {plan.get('cli_cmd') or '(none)'}\n\nTASKS:\n{summary}\n\n"
+            "Return ONLY the JSON object.")
+    msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}], max_tokens=2048)
+    obj = _parse_json_obj(msg.get("content") or "")
+    return [str(x)[:300] for x in (obj.get("issues") or []) if str(x).strip()][:8]
+
+
+HARNESS_API = (
+    "Harness API (acceptance/_forge_harness.py, already written, import it):\n"
+    "  from _forge_harness import AppTest, run_cli\n"
+    "  class Looks(AppTest):            # one running app per class, started with run_cmd on a free $PORT\n"
+    "      def test_create(self):\n"
+    "          status, body = self.app.post('/api/looks', {...})   # body is parsed JSON when the reply is JSON\n"
+    "  self.app.get(path) / post(path, dict) / put / patch / delete(path) -> (status, body)\n"
+    "  self.app.upload(path, field, filename, content_bytes, content_type, fields={}) -> (status, body)\n"
+    "  run_cli('args', input_text=None) -> (exit_code, output)   # for CLI products\n"
+)
+
+
+def _qa_files(obj) -> list[dict]:
+    files = obj.get("files") if isinstance(obj, dict) else obj
+    return [f for f in (files or []) if isinstance(f, dict) and f.get("path") and f.get("content")]
+
+
+def _check_test_file(path: str, content: str) -> str | None:
+    if not re.fullmatch(r"acceptance/test_[a-z0-9_]+\.py", path):
+        return f"{path}: name it acceptance/test_<area>.py"
+    try:
+        compile(content, path, "exec")
+    except SyntaxError as e:
+        return f"{path}: SyntaxError line {e.lineno}: {e.msg}"
+    if "def test_" not in content:
+        return f"{path}: has no test methods"
+    if re.search(r"skipTest|@unittest\.skip|pytest\.skip", content):
+        return f"{path}: never skip a test"
+    return None
+
+
+def write_acceptance_tests(root: pathlib.Path, api_url: str, model: str, stack: dict, idea_text: str) -> int:
+    """QA role: black-box tests from IDEA, SPEC and CONTRACT, written before any code. Workers cannot edit them."""
+    gate = load_gate(root)
+    if not gate.get("run_cmd") and not gate.get("cli_cmd"):
+        append_progress(root, "QA skipped: the plan declares no run_cmd or cli_cmd.")
+        return 0
+    fq.install_harness(root)
+    spec = (forge_dir(root) / "SPEC.md").read_text(encoding="utf-8")
+    contract = (forge_dir(root) / "CONTRACT.md").read_text(encoding="utf-8")
+    sys_prompt = (
+        "You are a QA engineer. Write black-box acceptance tests for a product that does not exist yet.\n"
+        "Python 3 standard library only (unittest). Talk to the product only through the harness below: HTTP or CLI.\n"
+        "Rules: test the behavior the user cares about, one feature per test; cover every feature in the idea; "
+        "follow CONTRACT exactly (routes, payloads, status codes); create the data each test needs; never import the "
+        "product's code; never skip; 8 to 20 tests in 1 to 4 files named acceptance/test_<area>.py.\n"
+        f"{HARNESS_API}\n"
+        'Output ONLY JSON: {"files": [{"path": "acceptance/test_x.py", "content": "..."}]}'
+    )
+    user = (f"IDEA:\n{idea_text[:4000]}\n\nSPEC:\n{spec[:3500]}\n\nCONTRACT:\n{contract[:5000]}\n\n"
+            f"run_cmd: {gate.get('run_cmd') or '(none)'} | cli_cmd: {gate.get('cli_cmd') or '(none)'}\n\nReturn ONLY the JSON object.")
+    errors, files = [], []
+    for _ in range(3):
+        prompt = user + ("\n\nFix these problems:\n- " + "\n- ".join(errors) if errors else "")
+        msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": prompt}], max_tokens=12000)
+        try:
+            files = _qa_files(extract_json_block(msg.get("content") or ""))
+        except Exception:
+            files = []
+        errors = [e for f in files[:4] if (e := _check_test_file(f["path"], f["content"]))] or ([] if files else ["Return at least one test file."])
+        if not errors:
+            break
+    good = [f for f in files[:4] if not _check_test_file(f["path"], f["content"])]
+    for f in good:
+        (root / f["path"]).write_text(f["content"], encoding="utf-8")
+    n_tests = sum(f["content"].count("def test_") for f in good)
+    log_event(root, "acceptance_written", {"files": len(good), "tests": n_tests})
+    append_progress(root, f"QA wrote {n_tests} acceptance tests in {len(good)} file(s).")
+    git_commit_all(root, f"forge(qa): {n_tests} black-box acceptance tests")
+    print(f"[forge:qa] {n_tests} acceptance tests in {len(good)} file(s)", flush=True)
+    return n_tests
+
+
+def review_acceptance_tests(root: pathlib.Path, api_url: str, model: str, failing_out: str) -> int:
+    """QA re-reads failing tests against CONTRACT. A test that contradicts the contract gets corrected; a correct one stays."""
+    contract = (forge_dir(root) / "CONTRACT.md").read_text(encoding="utf-8")
+    current = "\n\n".join(f"--- {p.relative_to(root)} ---\n{p.read_text(encoding='utf-8')[:6000]}" for p in fq.acceptance_files(root))
+    sys_prompt = (
+        "You are the QA engineer who wrote these acceptance tests. They still fail after fix rounds.\n"
+        "Decide for each failing test: if it contradicts CONTRACT (wrong route, payload, status code), correct the test. "
+        "If it matches CONTRACT, keep it: the product is wrong, not the test. Never weaken a correct test, never skip.\n"
+        f"{HARNESS_API}\n"
+        'Output ONLY JSON: {"files": [only the files you changed, full content], "notes": "one line"}'
+    )
+    user = f"CONTRACT:\n{contract[:5000]}\n\nTEST FILES:\n{current[:12000]}\n\nFAILING OUTPUT:\n{failing_out[-3000:]}\n\nReturn ONLY the JSON object."
+    msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}], max_tokens=12000)
+    obj = extract_json_block(msg.get("content") or "")
+    changed = 0
+    for f in _qa_files(obj):
+        if (root / f["path"]).exists() and not _check_test_file(f["path"], f["content"]):
+            (root / f["path"]).write_text(f["content"], encoding="utf-8")
+            changed += 1
+    if changed:
+        log_event(root, "acceptance_tests_revised", {"files": changed, "notes": str((obj or {}).get("notes", ""))[:200] if isinstance(obj, dict) else ""})
+        append_progress(root, f"QA corrected {changed} acceptance test file(s) that contradicted the contract.")
+        git_commit_all(root, f"forge(qa): correct {changed} acceptance test file(s)")
+    return changed
+
+
+def learn_lesson(api_url: str, model: str, stack: dict, task: dict, first_err: str) -> str:
+    """After a node failed and then passed: one general lesson for this stack, kept across runs."""
+    sys_prompt = (
+        f"A coding task on a {stack['id']} project failed, then passed. Write ONE general, actionable lesson for any "
+        f"future {stack['id']} project, in one sentence, so the same mistake does not happen again. "
+        'No project names. Output ONLY JSON: {"lesson": "..."}'
+    )
+    user = f"Task: {task['title']}\nFirst error:\n{first_err[-1500:]}\n\nReturn ONLY the JSON object."
+    msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}], max_tokens=512)
+    lesson = str(_parse_json_obj(msg.get("content") or "").get("lesson", "")).strip()
+    return lesson if fq.add_lesson(stack["id"], lesson) else ""
 
 
 # =========================
@@ -821,7 +1018,8 @@ def split_task_recursively(root: pathlib.Path, api_url: str, model: str, task: d
 # =========================
 # PHASE 3: RALPH WORKER
 # =========================
-def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict, prior_error: str = "", dep_context: str = "") -> tuple[bool, str]:
+def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict, prior_error: str = "", dep_context: str = "",
+                        lessons: str = "") -> tuple[bool, str]:
     """Run a single atomic task in a FRESH context window (Ralph Loop), then run verify_cmd."""
     contract = (forge_dir(root) / "CONTRACT.md").read_text(encoding="utf-8")
     files = list_project_files(root)
@@ -839,6 +1037,7 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
         "Use write_file to create/update files and run_bash to test them. write_file only accepts the Files Owned. "
         "Use the real exports shown under Dependency Code; never guess names. "
         "After each edit the forge runs the verify command and shows you its result. Stop once it passes."
+        + (f"\n{lessons}" if lessons else "")
     )
     user_parts = [
         f"## Assigned Task [{task['id']}]: {task['title']}\n{task['description']}",
@@ -991,7 +1190,8 @@ def plan_fix_tasks(root: pathlib.Path, api_url: str, model: str, stack: dict, ac
         "Output ONLY a JSON array of 1 to 3 task objects, each with "
         '"id", "title", "description", "depends_on", "files_owned", "verify_cmd".\n'
         f'Use IDs "F{round_num}-T1", "F{round_num}-T2". Each task depends on the previous one.\n'
-        f"Stack rules ({stack['id']}): {stack['rules']}\nTests: {TEST_RULE}"
+        f"Stack rules ({stack['id']}): {stack['rules']}\nTests: {TEST_RULE}\nProduct interface: {SERVER_RULE}\n"
+        "Black-box tests in acceptance/ run the product through run_cmd; fix the product so they pass. Tasks never edit acceptance/."
     )
     user_prompt = (
         f"Shared Contract:\n{contract[:3000]}\n\nProject files:\n{files[:2500]}\n\n"
@@ -1085,6 +1285,12 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                     exit_code = EXIT_BLOCKED
                     break
                 acc_ok, acc_out = run_gate(root, stack, include_smoke=True)
+                if acc_ok and fq.acceptance_files(root):
+                    ar = fq.run_acceptance(root)
+                    log_event(root, "acceptance_progress", {"id": "final", "passed": ar["passed"], "total": ar["total"]})
+                    if not ar["ok"]:
+                        acc_ok = False
+                        acc_out = f"ACCEPTANCE TESTS {ar['passed']}/{ar['total']} passed (black-box, acceptance/):\n{ar['out'][-2500:]}"
                 fix_round = state.get("fix_round", 0)
                 log_event(root, "acceptance", {"ok": acc_ok, "stack": stack["id"], "round": fix_round})
                 append_progress(root, f"ACCEPTANCE {'PASS' if acc_ok else 'FAIL'} ({stack['id']}, round {fix_round})"
@@ -1113,6 +1319,12 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                     print("[forge] Acceptance failed and no fix rounds are left.", flush=True)
                     exit_code = EXIT_ACCEPT_FAIL
                     break
+                if fix_round >= 1 and acc_out.startswith("ACCEPTANCE TESTS"):
+                    # Tests can be wrong too. QA checks them against CONTRACT once per round before more fixes.
+                    try:
+                        review_acceptance_tests(root, arch_url, architect_model, acc_out)
+                    except Exception as e:
+                        print(f"[forge] acceptance test review failed: {e}", flush=True)
                 try:
                     fixes = plan_fix_tasks(root, arch_url, architect_model, stack, acc_out, fix_round + 1)
                 except Exception as e:
@@ -1138,16 +1350,34 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                     append_progress(root, f"Pre-flight repaired verify_cmd of `{task['id']}`: {'; '.join(issues)[:200]}")
                 except Exception as e:
                     print(f"[forge] pre-flight verify repair failed for {task['id']}: {e}", flush=True)
+            # Proactive split: a task the Architect rated very hard is split before any attempt is spent on it.
+            if task.get("complexity", 0) >= 8 and task["depth"] < max_depth and task["attempts"] == 0 and not task.get("presplit"):
+                task["presplit"] = True
+                try:
+                    children = split_task_recursively(root, arch_url, architect_model, task,
+                                                      f"PROACTIVE SPLIT: the Architect rated this task {task['complexity']}/10 before any attempt. "
+                                                      "Split it into 2 or 3 smaller, sequential steps a small model can finish alone.")
+                except Exception as e:
+                    print(f"[forge] proactive split failed for {task['id']}: {e}", flush=True)
+                    children = []
+                if children:
+                    task["status"] = "split"
+                    idx = tasks.index(task)
+                    tasks[idx + 1 : idx + 1] = children
+                    rewire_dependencies(tasks, task["id"], children[-1]["id"])
+                    save_tasks(root, state)
+                    continue
             task["status"] = "in_progress"
             save_tasks(root, state)
             log_event(root, "task_started", {"id": task["id"], "depth": task["depth"], "title": task["title"][:120]})
 
-            passed, last_err = False, ""
+            passed, last_err, first_err = False, "", ""
+            lessons = fq.lessons_block(stack["id"])
             while task["attempts"] < task.get("max_attempts", 3) and time.time() < deadline:
                 task["attempts"] += 1
                 save_tasks(root, state)
                 passed, last_err = execute_worker_node(root, api_url, worker_model, task, prior_error=last_err,
-                                                       dep_context=dependency_context(root, tasks, task))
+                                                       dep_context=dependency_context(root, tasks, task), lessons=lessons)
                 if passed:
                     # The node passed its own verify. The project gate checks that it did not break the rest.
                     gate_ok, gate_out = run_gate(root, stack)
@@ -1157,6 +1387,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                         print(f"[forge] {task['id']} passed its verify but the project gate failed.", flush=True)
                 if passed:
                     break
+                first_err = first_err or last_err
                 kind = diagnose_failure(last_err)
                 task["last_diagnosis"] = kind
                 log_event(root, "task_diagnosed", {"id": task["id"], "kind": kind, "attempt": task["attempts"]})
@@ -1182,6 +1413,18 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 committed = git_commit_all(root, f"forge({task['id']}): {task['title']}")
                 log_event(root, "task_done", {"id": task["id"], "attempts": task["attempts"], "committed": committed})
                 append_progress(root, f"PASS `{task['id']}` ({task['title']}) in {task['attempts']} attempt(s).")
+                if first_err:
+                    try:
+                        lesson = learn_lesson(arch_url, architect_model, stack, task, first_err)
+                        if lesson:
+                            log_event(root, "lesson_learned", {"id": task["id"], "stack": stack["id"], "lesson": lesson[:200]})
+                    except Exception as e:
+                        print(f"[forge] lesson extraction failed: {e}", flush=True)
+                if fq.acceptance_files(root):
+                    # Progress the user can trust: how many black-box tests the product passes now.
+                    ar = fq.run_acceptance(root)
+                    log_event(root, "acceptance_progress", {"id": task["id"], "passed": ar["passed"], "total": ar["total"]})
+                    print(f"[forge] acceptance tests after {task['id']}: {ar['passed']}/{ar['total']}", flush=True)
             else:
                 attempt_diff = capture_attempt_diff(root)
                 git_rollback_working_tree(root)

@@ -90,6 +90,7 @@ def pipeline_signals(events: list[dict]) -> dict:
     """Signals from the newer pipeline stages: failure diagnosis, project gate, acceptance rounds."""
     diag: dict[str, int] = {}
     acceptance, gate_failed, fixes = [], 0, 0
+    progress, spec_reviews, lessons, qa_tests, qa_revisions = [], [], [], 0, 0
     for e in events:
         ev = e.get("event")
         if ev == "task_diagnosed":
@@ -101,8 +102,19 @@ def pipeline_signals(events: list[dict]) -> dict:
             acceptance.append({"ts": e.get("ts"), "ok": bool(e.get("ok")), "round": e.get("round", 0)})
         elif ev == "fix_planned":
             fixes += e.get("count", 0)
+        elif ev == "acceptance_progress":
+            progress.append({"ts": e.get("ts"), "id": e.get("id"), "passed": e.get("passed", 0), "total": e.get("total", 0)})
+        elif ev == "spec_reviewed":
+            spec_reviews.append(e.get("issues", 0))
+        elif ev == "acceptance_written":
+            qa_tests = e.get("tests", 0)
+        elif ev == "lesson_learned":
+            lessons.append(e.get("lesson", ""))
+        elif ev == "acceptance_tests_revised":
+            qa_revisions += 1
     return {"diagnoses": dict(sorted(diag.items(), key=lambda kv: -kv[1])), "gate_failed": gate_failed,
-            "acceptance": acceptance, "fix_tasks": fixes}
+            "acceptance": acceptance, "fix_tasks": fixes, "acceptance_progress": progress, "spec_reviews": spec_reviews,
+            "qa_tests": qa_tests, "lessons": lessons, "qa_revisions": qa_revisions}
 
 
 def event_counts(events: list[dict]) -> dict:
