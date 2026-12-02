@@ -162,6 +162,17 @@ check("decide: acceptance gets one more set", fa.decide(3, C0)[0] == "restart_re
 check("decide: crash restarts then gives up", fa.decide(1, C0)[0] == "restart" and fa.decide(-9, {**C0, "restarts": 8})[0] == "finish")
 check("decide: lock waits", fa.decide(5, C0)[0] == "wait")
 
+# A tiny fake LLM server: the supervisor waits for /models before each run, and CI machines have no LLM.
+import http.server as _hs, threading as _th
+class _Models(_hs.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        b = _json.dumps({"data": [{"id": "stub-model"}]}).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b)
+_llm = _hs.ThreadingHTTPServer(("127.0.0.1", 0), _Models)
+_th.Thread(target=_llm.serve_forever, daemon=True).start()
+_os.environ["FORGE_API_URL"] = _os.environ["FORGE_ARCHITECT_API_URL"] = f"http://127.0.0.1:{_llm.server_address[1]}/v1"
+
 # supervisor end to end on a finished, green python project: one run, exit 0, state finished
 S = pathlib.Path(tempfile.mkdtemp())
 subprocess.run("git init -q && git commit -q --allow-empty -m init", shell=True, cwd=S)
