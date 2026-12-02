@@ -39,7 +39,7 @@ STALL_MINUTES = float(os.environ.get("FORGE_STALL_MINUTES", "50"))  # worst LLM 
 MAX_CRASH_RESTARTS = 8
 BACKOFF_BASE = float(os.environ.get("FORGE_BACKOFF_BASE", "30"))  # seconds; doubles per crash, capped at 10 min
 MAX_UNBLOCKS = 2  # blocked runs in a row that finish no task; a run that makes progress resets the count
-MAX_ACCEPT_RETRIES = 1
+MAX_ACCEPT_RETRIES = 1  # fix sets in a row that do not raise the acceptance score
 MAX_REPLANS = 3  # after the retries run out, the Architect re-plans the blocked part, while at least an hour is left
 
 
@@ -489,6 +489,20 @@ def cmd_doctor(args) -> int:
 # =========================
 # SUPERVISOR
 # =========================
+def best_acceptance(project: pathlib.Path) -> int:
+    """The highest acceptance score any run reached, from the event log."""
+    best = 0
+    p = project / ".forge" / "events.jsonl"
+    if p.exists():
+        for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if '"acceptance_progress"' in line:
+                try:
+                    best = max(best, int(json.loads(line).get("passed", 0)))
+                except (ValueError, TypeError):
+                    pass
+    return best
+
+
 def done_count(project: pathlib.Path) -> int:
     tasks = read_json(project / ".forge" / "tasks.json", {}).get("tasks") or []
     return sum(1 for t in tasks if t.get("status") == "done")
@@ -584,7 +598,7 @@ def cmd_supervise(args) -> int:
         if replan_next:
             cmd.append("--replan")
         log = project / ".forge" / f"run-sup-{n:02d}.log"
-        done_before = done_count(project)
+        done_before, acc_before = done_count(project), best_acceptance(project)
         with log.open("ab") as fh:
             child = subprocess.Popen(cmd, cwd=str(project), stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                      start_new_session=True, env={**os.environ, "PYTHONUNBUFFERED": "1"})
@@ -602,6 +616,9 @@ def cmd_supervise(args) -> int:
             note(f"run {n} finished {done_count(project) - done_before} task(s) before it blocked, so the retry count starts again")
             sup["unblocks"] = 0
         sup["hours_left"] = round(max(0.0, (deadline - time.time()) / 3600), 2)
+        if code == lf.EXIT_ACCEPT_FAIL and best_acceptance(project) > acc_before and sup.get("accept_retries"):
+            note(f"run {n} raised the acceptance score to {best_acceptance(project)}, so the fix retry count starts again")
+            sup["accept_retries"] = 0
         action, why = decide(code, sup)
         save(last_exit=code, last_decision=f"{action}: {why}")
         if action == "finish":

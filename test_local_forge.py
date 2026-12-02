@@ -269,6 +269,8 @@ check("probe: runs each subcommand the tests use and shows the real error",
 _DP = pathlib.Path(tempfile.mkdtemp()); (_DP / ".forge").mkdir()
 (_DP / ".forge" / "tasks.json").write_text('{"tasks":[{"status":"done"},{"status":"split"},{"status":"done"},{"status":"blocked"}]}')
 check("supervisor: counts done tasks for progress", fa.done_count(_DP) == 2)
+(_DP / ".forge" / "events.jsonl").write_text('{"event": "acceptance_progress", "passed": 3}\n{"event": "task_done"}\n{"event": "acceptance_progress", "passed": 7}\n')
+check("supervisor: best acceptance score from events", fa.best_acceptance(_DP) == 7)
 check("decide: acceptance gets one more set", fa.decide(3, C0)[0] == "restart_reset_fix" and fa.decide(3, {**C0, "accept_retries": 1})[0] == "finish")
 check("decide: crash restarts then gives up", fa.decide(1, C0)[0] == "restart" and fa.decide(-9, {**C0, "restarts": 8})[0] == "finish")
 check("decide: lock waits", fa.decide(5, C0)[0] == "wait")

@@ -9,6 +9,7 @@ All notable changes to forge. The format follows [Keep a Changelog](https://keep
 
 ### Fixed
 - A check like `go test ./...; rm -rf "$DIR"` exited with the code of `rm`, so it passed even when the tests failed. Forge now keeps the check's exit code through trailing cleanup and drops a trailing `|| true`. This applies to every task check and to the smoke command.
+- The supervisor keeps granting acceptance fix sets while they raise the acceptance score. It stops after a set with no gain.
 - Short Architect calls (diagnosis, lessons, run_cmd) get a larger token budget, so reasoning models do not return an empty answer.
 
 ## [0.4.1] - 2026-12-02
