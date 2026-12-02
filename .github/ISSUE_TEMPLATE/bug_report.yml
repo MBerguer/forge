@@ -1,0 +1,44 @@
+name: Bug report
+description: Something in forge broke or behaved wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for the report. The more of the run you share, the faster it gets fixed.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you expected, and what you saw.
+    validations:
+      required: true
+  - type: textarea
+    id: prompt
+    attributes:
+      label: The prompt
+      description: The /forge prompt or the local-forge command you ran.
+      render: text
+  - type: input
+    id: model
+    attributes:
+      label: Model and server
+      placeholder: qwen3.8-35b-a3b-distill on LM Studio 0.4.24
+    validations:
+      required: true
+  - type: dropdown
+    id: stack
+    attributes:
+      label: Stack
+      options: [go, rust, python, node, node-ts, java, generic, not sure]
+  - type: textarea
+    id: doctor
+    attributes:
+      label: local-forge doctor
+      description: Paste the output of `local-forge doctor`.
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The last lines of `.forge/progress.md` and `.forge/supervisor.log`, and the failing verify output if there is one.
+      render: text

@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: tests (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: git identity for test repos
+        run: |
+          git config --global user.name "forge-ci"
+          git config --global user.email "forge-ci@users.noreply.github.com"
+          git config --global init.defaultBranch main
+      - name: compile
+        run: python -m py_compile *.py
+      - name: tests
+        run: python -B test_local_forge.py
+
+  install:
+    name: install script
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck install.sh
+      - name: setup in a clean home
+        run: |
+          export HOME="$(mktemp -d)"
+          mkdir -p "$HOME/.config/opencode" "$HOME/.codex"
+          python3 local_forge.py setup
+          test -L "$HOME/.local/bin/local-forge"
+          test -f "$HOME/.config/opencode/commands/forge.md"
+          grep -q "local-forge" "$HOME/.codex/config.toml"

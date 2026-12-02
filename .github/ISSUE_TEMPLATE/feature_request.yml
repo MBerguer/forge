@@ -1,0 +1,20 @@
+name: Idea or feature
+description: A way to make forge build better software
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What goes wrong today, or what you cannot do. A real run is the best example.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea
+  - type: textarea
+    id: measure
+    attributes:
+      label: How would we measure it
+      description: Which bench number should move (acceptance score, blocked tasks, splits, minutes)?

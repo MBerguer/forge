@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Which local model should I use?
+    url: https://github.com/MBerguer/local-multiagent-bench
+    about: The benchmark that compares local models for multi-agent coding on Apple Silicon.

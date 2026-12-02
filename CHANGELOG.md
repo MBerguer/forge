@@ -1,0 +1,45 @@
+# Changelog
+
+All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
+
+## [0.3.0] - 2026-12-02
+
+### Added
+- `local-forge setup`: one command installs the CLI, the `/forge` slash commands and the MCP server for OpenCode, T3 Code, Claude Code and Codex. `--dry-run` and `--remove` are supported.
+- `install.sh` one-line installer.
+- English dashboard, Linux memory stats, CI on macOS and Linux with Python 3.10 to 3.13.
+- Contributor docs, issue and PR templates.
+
+### Fixed
+- The acceptance harness returns redirects as is and exposes response headers.
+- Tests that never ran (the app did not start) count as failed in the acceptance score.
+- QA tests that call an unknown harness method, start processes or set `PORT` are rejected and rewritten.
+
+## [0.2.0] - 2026-12-01
+
+### Added
+- Plan review: an independent reviewer checks SPEC, CONTRACT and tasks against the idea.
+- QA role: black-box acceptance tests in `acceptance/`, written before any code, run through `run_cmd` or `cli_cmd`.
+- Proactive split for tasks rated 8/10 or harder.
+- Lessons per stack, kept across runs in `~/.local-forge/lessons/`.
+- `local-forge bench` to score pipeline changes on fixed ideas and stacks.
+- One-prompt `start` with intake, doctor, supervisor, dashboard and `--here` for the current repo.
+- Local MCP server with `forge_start`, `forge_status`, `forge_stop` and `forge_resume`.
+- Failure diagnosis with a fix per failure class, and acceptance fix rounds.
+- Stack registry (Go, Rust, Python, Node, Node TS, Java, generic) with project gates that find tests with the toolchain itself.
+- Persistent tests per task, file ownership, early stop when verify passes.
+- Telemetry dashboard with the task graph, timeline and pipeline signals.
+
+### Fixed
+- The project gate ran the project's own `npm test`, which could skip most tests. Gates now discover the full test suite.
+- `.forge/` is excluded from rollbacks.
+- Harness-owned variables (`PORT`, `DATA_DIR`, `DB_PATH`) are stripped from `run_cmd`.
+
+## [0.1.0] - 2026-11-29
+
+### Added
+- First recursive divide-and-conquer engine: Architect plan, Ralph loop worker, `verify_cmd` per task, split on failure, lock file and resume.
+
+[0.3.0]: https://github.com/MBerguer/forge/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/MBerguer/forge/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/MBerguer/forge/releases/tag/v0.1.0
