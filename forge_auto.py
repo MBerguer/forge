@@ -561,7 +561,8 @@ def cmd_supervise(args) -> int:
 
     # 2. Run, watch, decide.
     n = 0
-    unblock_next = False
+    # A resumed project may hold blocked nodes from an earlier run: give them a fresh ladder on the first run.
+    unblock_next = any(t.get("status") == "blocked" for t in read_json(project / ".forge" / "tasks.json", {}).get("tasks") or [])
     while time.time() < deadline:
         if not ensure_llm(api):
             save(phase="waiting_llm")
