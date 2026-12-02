@@ -18,6 +18,7 @@ import json
 import os
 import pathlib
 import re
+import sys
 import subprocess
 import time
 
@@ -62,15 +63,28 @@ def proc_stats(pattern: str) -> dict | None:
     return {"pid": int(row[0]), "cpu": float(row[1]), "rss_mb": round(int(row[2]) / 1024, 1), "etime": row[3]}
 
 
+def _linux_mem() -> tuple[int, int] | None:
+    try:
+        info = dict(re.findall(r"^(\w+):\s+(\d+) kB", pathlib.Path("/proc/meminfo").read_text(), re.M))
+    except OSError:
+        return None
+    total = int(info.get("MemTotal", 0)) * 1024
+    return total, total - int(info.get("MemAvailable", 0)) * 1024
+
+
 def system_stats() -> dict:
-    mem_total = int(sh("sysctl -n hw.memsize").strip() or 0)
-    vm = sh("vm_stat")
-    page = 16384
-    m = re.search(r"page size of (\d+) bytes", vm)
-    if m:
-        page = int(m.group(1))
-    pages = {k: int(v) for k, v in re.findall(r"Pages (free|active|inactive|wired down|speculative):\s+(\d+)", vm)}
-    used = (pages.get("active", 0) + pages.get("wired down", 0)) * page
+    lin = _linux_mem() if sys.platform.startswith("linux") else None
+    if lin:
+        mem_total, used = lin
+    else:
+        mem_total = int(sh("sysctl -n hw.memsize").strip() or 0)
+        vm = sh("vm_stat")
+        page = 16384
+        m = re.search(r"page size of (\d+) bytes", vm)
+        if m:
+            page = int(m.group(1))
+        pages = {k: int(v) for k, v in re.findall(r"Pages (free|active|inactive|wired down|speculative):\s+(\d+)", vm)}
+        used = (pages.get("active", 0) + pages.get("wired down", 0)) * page
     try:
         load = os.getloadavg()
     except OSError:

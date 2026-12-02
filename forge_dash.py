@@ -100,9 +100,9 @@ def make_handler():
     return H
 
 
-PAGE = r"""<!doctype html><html lang="es"><head><meta charset="utf-8">
+PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>FORGE · telemetría</title>
+<title>FORGE · telemetry</title>
 <style>
 :root{--bg:#000;--fg:#f5f5f7;--mut:#86868b;--dim:#48484a;--hair:rgba(255,255,255,.10);--hair2:rgba(255,255,255,.2);
   --ok:#3ddc84;--run:#ffb020;--bad:#e82127;--pend:#5b5f66;--split:#8aa4ff;--blue:#7fdbff;--rose:#ff6b9a;color-scheme:dark}
@@ -243,12 +243,12 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font:11px/1.55 "SF Mono"
 .sub3{margin:0 0 10px;font-size:9.5px;font-weight:500;color:var(--mut);text-transform:uppercase;letter-spacing:.22em}
 </style></head><body>
 <header>
-  <div class="brand">FORGE<span>TELEMETRÍA</span></div>
+  <div class="brand">FORGE<span>TELEMETRY</span></div>
   <span class="live" id="live"><i></i><span id="livetxt">conectando</span></span>
   <span class="grow"></span>
   <span class="badge" id="bSup" hidden>supervisor <b>–</b></span>
   <span class="badge" id="bStack">stack <b>–</b></span>
-  <span class="badge" id="bAcc">aceptación <b>pendiente</b></span>
+  <span class="badge" id="bAcc">acceptance <b>pending</b></span>
   <span class="mono mut" id="proj" style="font-size:11px;letter-spacing:.1em"></span>
   <span class="mono dim" id="clock" style="font-size:11px;letter-spacing:.1em"></span>
 </header>
@@ -263,7 +263,7 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font:11px/1.55 "SF Mono"
         <circle id="ringFg" cx="100" cy="100" r="92" fill="none" stroke="#f5f5f7" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="0 578" transform="rotate(-90 100 100)" style="transition:stroke-dasharray .8s ease"/>
         <circle id="ringRun" cx="100" cy="100" r="92" fill="none" stroke="#ffb020" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="0 578" transform="rotate(-90 100 100)" style="transition:stroke-dasharray .8s ease"/>
       </svg>
-      <div class="c"><div class="big num" id="ringPct">0<small>%</small></div><div class="lbl" id="ringLbl">hojas</div></div>
+      <div class="c"><div class="big num" id="ringPct">0<small>%</small></div><div class="lbl" id="ringLbl">leaves</div></div>
     </div>
     <div class="bigs" id="stats"></div>
   </section>
@@ -273,14 +273,14 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font:11px/1.55 "SF Mono"
     <div class="panel">
       <h3>
         <div class="tabs" id="views">
-          <button data-view="graph" class="on">Grafo</button>
-          <button data-view="time">Línea de tiempo</button>
+          <button data-view="graph" class="on">Graph</button>
+          <button data-view="time">Timeline</button>
         </div>
         <span class="legend" id="legend">
-          <span><i style="background:var(--ok)"></i>hecho</span><span><i style="background:var(--run)"></i>en curso</span>
-          <span><i style="background:var(--pend)"></i>pendiente</span><span><i style="background:var(--bad)"></i>bloqueado</span>
-          <span><i style="border:1.5px solid var(--split);width:7px;height:7px;box-sizing:border-box"></i>dividido</span>
-          <span><span class="ln"></span>depende de</span>
+          <span><i style="background:var(--ok)"></i>done</span><span><i style="background:var(--run)"></i>running</span>
+          <span><i style="background:var(--pend)"></i>pending</span><span><i style="background:var(--bad)"></i>blocked</span>
+          <span><i style="border:1.5px solid var(--split);width:7px;height:7px;box-sizing:border-box"></i>split</span>
+          <span><span class="ln"></span>depends on</span>
         </span>
       </h3>
       <div class="view on" id="vgraph">
@@ -296,9 +296,9 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font:11px/1.55 "SF Mono"
       <h3>
         <div class="tabs" id="tabs">
           <button data-tab="diag" class="on">Pipeline</button>
-          <button data-tab="tree">Nodos</button>
-          <button data-tab="events">Eventos</button>
-          <button data-tab="hist">Intentos</button>
+          <button data-tab="tree">Nodes</button>
+          <button data-tab="events">Events</button>
+          <button data-tab="hist">Attempts</button>
           <button data-tab="log">Log</button>
         </div>
       </h3>
@@ -318,7 +318,7 @@ const f=(n,d=1)=>(n==null||isNaN(n))?'–':Number(n).toFixed(d);
 const fmtDur=s=>{ if(s==null) return '–'; s=Math.round(s); const h=Math.floor(s/3600), m=Math.floor(s%3600/60), x=s%60; return h? `${h}h ${m}m` : m? `${m}m ${x}s` : `${x}s`; };
 const hhmm=ts=>new Date(ts*1000).toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
 const STATUS_COL={done:C.ok,in_progress:C.amber,blocked:C.bad,pending:C.pend,split:C.split};
-const STATUS_ES={done:'hecho',in_progress:'en curso',blocked:'bloqueado',pending:'pendiente',split:'dividido'};
+const STATUS_ES={done:'done',in_progress:'running',blocked:'blocked',pending:'pending',split:'split'};
 
 /* ghost trend: sparkline drawn behind a number. Hover swaps the number for the hovered sample. */
 function ghost(host, vals, color, fmtFn){
@@ -346,7 +346,7 @@ function ghost(host, vals, color, fmtFn){
       const el=host.querySelector('[data-val]');
       if(el){ el.innerHTML=host._fmt(v[i]); el.dataset.hover='1'; }
       const sub=host.querySelector('[data-sub]');
-      if(sub){ const ago=v.length-1-i; sub.textContent= ago? `hace ${ago} ${ago===1?'muestra':'muestras'}` : 'ahora'; sub.dataset.hover='1'; }
+      if(sub){ const ago=v.length-1-i; sub.textContent= ago? `${ago} ${ago===1?'sample':'samples'} ago` : 'now'; sub.dataset.hover='1'; }
     });
     host.addEventListener('mouseleave',()=>{
       const el=host.querySelector('[data-val]'); if(el){ el.innerHTML=host._fmt(host._vals.at(-1)); delete el.dataset.hover; }
@@ -362,7 +362,7 @@ function rolling(arr,w){ return arr.map((_,i)=>avg(arr.slice(Math.max(0,i-w+1),i
 function renderHero(s,m,H){
   const pct=s.pct||0, c=s.counts||{}, tot=s.total_leaves||1;
   $('ringPct').innerHTML=Math.round(pct)+'<small>%</small>';
-  $('ringLbl').textContent=`${s.done} de ${s.total_leaves} hojas`;
+  $('ringLbl').textContent=`${s.done} of ${s.total_leaves} leaves`;
   const circ=2*Math.PI*92;
   $('ringFg').setAttribute('stroke-dasharray',`${(pct/100*circ).toFixed(1)} ${circ.toFixed(1)}`);
   const donePct=(c.done||0)/tot*100, runPct=(c.in_progress||0)/tot*100;
@@ -373,17 +373,17 @@ function renderHero(s,m,H){
   const vSeries=rolling(m.series.verify.map(x=>x*100),10);
   const hd=H.map(p=>p.done), hp=H.map(p=>p.pending);
   const stats=[
-    {k:'Hojas', v:`${s.done}<small>/${s.total_leaves}</small>`, sub:`${s.pct}% · bloqueadas ${c.blocked||0}`, series:hd, color:C.white, fmt:v=>`${v}`},
+    {k:'Leaves', v:`${s.done}<small>/${s.total_leaves}</small>`, sub:`${s.pct}% · blocked ${c.blocked||0}`, series:hd, color:C.white, fmt:v=>`${v}`},
     (s.run_state==='finished'
-      ? {k:'Run', v:'listo', sub:`terminó en ${f(s.run.finished_min,1)} min`, series:hp, color:C.blue, fmt:v=>`${v}`}
-      : {k:'ETA restante', v: e.eta_seconds!=null? fmtDur(e.eta_seconds):'–', sub: e.eta_seconds!=null? `hasta ${fmtDur(e.eta_high_seconds)}`: (s.run_state==='stopped'?'run detenido':'esperando nodos'), series:hp, color:C.blue, fmt:v=>`${v}`}),
+      ? {k:'Run', v:'done', sub:`finished in ${f(s.run.finished_min,1)} min`, series:hp, color:C.blue, fmt:v=>`${v}`}
+      : {k:'ETA', v: e.eta_seconds!=null? fmtDur(e.eta_seconds):'–', sub: e.eta_seconds!=null? `up to ${fmtDur(e.eta_high_seconds)}`: (s.run_state==='stopped'?'run stopped':'waiting for nodes'), series:hp, color:C.blue, fmt:v=>`${v}`}),
     (()=>{ const pr=(m.pipeline&&m.pipeline.acceptance_progress)||[], last=pr.at(-1);
       return last&&last.total
-        ? {k:'Aceptación', v:`${last.passed}<small>/${last.total}</small>`, sub:`tests de caja negra · ${Math.round(100*last.passed/last.total)}%`,
+        ? {k:'Acceptance', v:`${last.passed}<small>/${last.total}</small>`, sub:`black-box tests · ${Math.round(100*last.passed/last.total)}%`,
            series:pr.map(p=>p.total?100*p.passed/p.total:0), color:C.teal, fmt:v=>`${Math.round(v)}%`}
-        : {k:'Nodos / hora', v:f(tp.nodes_per_hour,1), sub:`${tp.done_last_hour} en la última hora`, series:hd, color:C.teal, fmt:v=>f(v,1)}; })(),
-    {k:'Verify pasa', v: vr==null?'–':`${Math.round(vr)}<small>%</small>`, sub:`${m.series.verify.length} corridas`, series:vSeries.length>1?vSeries:[0,0], color:C.ok, fmt:v=>`${Math.round(v)}%`},
-    {k:'Nodo promedio', v: fmtDur(tp.avg_node_seconds_recent5), sub:'últimos 5 nodos', series:m.timeline.filter(b=>b.status==='done').map(b=>b.seconds), color:C.amber, fmt:v=>fmtDur(v)},
+        : {k:'Nodes / hour', v:f(tp.nodes_per_hour,1), sub:`${tp.done_last_hour} in the last hour`, series:hd, color:C.teal, fmt:v=>f(v,1)}; })(),
+    {k:'Verify pass', v: vr==null?'–':`${Math.round(vr)}<small>%</small>`, sub:`${m.series.verify.length} runs`, series:vSeries.length>1?vSeries:[0,0], color:C.ok, fmt:v=>`${Math.round(v)}%`},
+    {k:'Avg node', v: fmtDur(tp.avg_node_seconds_recent5), sub:'last 5 nodes', series:m.timeline.filter(b=>b.status==='done').map(b=>b.seconds), color:C.amber, fmt:v=>fmtDur(v)},
   ];
   const host=$('stats');
   if(!host.dataset.built){
@@ -404,7 +404,7 @@ function renderHero(s,m,H){
 
 function renderGantt(m){
   const tl=m.timeline.slice(-10);
-  if(!tl.length){ $('gantt').innerHTML='<div class="empty">Sin nodos arrancados todavía.</div>'; $('axis').innerHTML=''; return; }
+  if(!tl.length){ $('gantt').innerHTML='<div class="empty">No nodes started yet.</div>'; $('axis').innerHTML=''; return; }
   const t0=Math.min(...tl.map(b=>b.start)), t1=Math.max(...tl.map(b=>b.end||b.start), Date.now()/1000);
   const span=Math.max(t1-t0,1);
   $('gantt').innerHTML=tl.map(b=>{
@@ -416,14 +416,14 @@ function renderGantt(m){
   $('axis').innerHTML=`<span>${hhmm(t0)}</span><span>${hhmm(t0+span/2)}</span><span>${hhmm(t1)}</span>`;
 }
 
-const DIAG_ES={fake_pass:'falso pase',timeout:'timeout',gate:'rompió el gate',missing_dependency:'dependencia faltante',
-  interface_mismatch:'interfaz desalineada',verify_broken:'verify roto',logic:'lógica'};
+const DIAG_ES={fake_pass:'fake pass',timeout:'timeout',gate:'broke the gate',missing_dependency:'missing dependency',
+  interface_mismatch:'interface mismatch',verify_broken:'broken verify',logic:'logic'};
 let VIEW='graph', HOVER=null, PIN=null;
 
 /* Decomposition tree (split parent -> children) laid out top-down, plus dependency arcs between nodes. */
 function renderGraph(s){
   const host=$('graph'); const nodes=s.nodes||[];
-  if(!nodes.length){ host.innerHTML='<div class="empty">Sin plan todavía.</div>'; $('detail').innerHTML=''; return; }
+  if(!nodes.length){ host.innerHTML='<div class="empty">No plan yet.</div>'; $('detail').innerHTML=''; return; }
   const byId=new Map(nodes.map(n=>[n.id,n]));
   const parentOf=id=>{ const i=id.lastIndexOf('.'); if(i<0) return null; const p=id.slice(0,i); return byId.has(p)?p:null; };
   const kids=new Map(), roots=[];
@@ -473,14 +473,14 @@ function renderDetail(s){
   const nodes=s.nodes||[];
   const cur=nodes.find(n=>n.status==='in_progress') || nodes.filter(n=>n.status==='blocked').at(-1) || nodes.filter(n=>n.status==='pending')[0] || nodes.at(-1);
   const n=nodes.find(x=>x.id===(PIN||HOVER)) || cur; if(!n){ $('detail').innerHTML=''; return; }
-  const mode= PIN? 'fijado' : HOVER? '' : 'siguiendo';
+  const mode= PIN? 'pinned' : HOVER? '' : 'following';
   const err= n.last_error && n.status!=='done' ? `<div class="err">${esc(n.last_error.split('\n').slice(-3).join('\n'))}</div>` : '';
   $('detail').innerHTML=`<div class="t1"><span class="id mono">${esc(n.id)}</span><span class="st ${esc(n.status)}"><i></i>${esc(STATUS_ES[n.status]||n.status)}</span>
       <span class="ti">${esc(n.title)}</span><span class="grow"></span><span class="dim" style="font-size:10px;letter-spacing:.16em;text-transform:uppercase">${mode}</span></div>
     <div class="cell"><span class="kv">verify</span><span class="mono">${esc(n.verify_cmd)}</span></div>
-    <div class="cell"><span class="kv">intentos</span>${n.attempts}/${n.max_attempts}${n.diagnosis?` <span class="kv" style="margin-left:14px">diagnóstico</span>${esc(DIAG_ES[n.diagnosis]||n.diagnosis)}`:''}</div>
-    <div class="cell"><span class="kv">archivos</span><span class="mono">${esc((n.files_owned||[]).join(', ')||'–')}</span></div>
-    <div class="cell"><span class="kv">depende de</span><span class="mono">${esc((n.depends_on||[]).join(', ')||'–')}</span></div>${err}`;
+    <div class="cell"><span class="kv">attempts</span>${n.attempts}/${n.max_attempts}${n.diagnosis?` <span class="kv" style="margin-left:14px">diagnosis</span>${esc(DIAG_ES[n.diagnosis]||n.diagnosis)}`:''}</div>
+    <div class="cell"><span class="kv">files</span><span class="mono">${esc((n.files_owned||[]).join(', ')||'–')}</span></div>
+    <div class="cell"><span class="kv">depends on</span><span class="mono">${esc((n.depends_on||[]).join(', ')||'–')}</span></div>${err}`;
 }
 function renderBadges(s,m){
   const ps=s.pipeline||{}, acc=(m.pipeline&&m.pipeline.acceptance)||[];
@@ -495,28 +495,28 @@ function renderBadges(s,m){
   }
   const last=acc.at(-1), b=$('bAcc');
   b.className='badge'+(last?(last.ok?' ok':' bad'):'');
-  b.innerHTML= last? `aceptación <b>${last.ok?'pasa':'falla'}</b> · ronda ${last.round}` : 'aceptación <b>pendiente</b>';
+  b.innerHTML= last? `acceptance <b>${last.ok?'passes':'fails'}</b> · round ${last.round}` : 'acceptance <b>pending</b>';
 }
 let TAB='diag', LAST=null;
 function renderTab(s,m){
   const b=$('tabbody');
   if(TAB==='diag'){
     const p=m.pipeline||{}, ps=s.pipeline||{}, ev=m.events||{}, se=m.series||{};
-    const acc=(p.acceptance||[]).map(a=>`<span class="chip ${a.ok?'ok':'bad'}">ronda ${a.round} · ${a.ok?'pasa':'falla'}</span>`).join('');
+    const acc=(p.acceptance||[]).map(a=>`<span class="chip ${a.ok?'ok':'bad'}">round ${a.round} · ${a.ok?'passes':'fails'}</span>`).join('');
     const es=se.early_stop_turns||[];
-    const kp=[[p.gate_failed||0,'gate falló'],[se.early_stops||0,'cortes tempranos'],[es.length?f(avg(es),1):'–','turno medio de corte'],
-              [ev.verify_repaired||0,'verify reparados'],[ev.split||0,'divisiones'],[ev.rewritten||0,'reescrituras'],
-              [p.qa_tests||0,'tests de QA'],[(p.spec_reviews||[]).length,'revisiones de spec'],[(p.lessons||[]).length,'lecciones nuevas']];
+    const kp=[[p.gate_failed||0,'gate failed'],[se.early_stops||0,'early stops'],[es.length?f(avg(es),1):'–','avg stop turn'],
+              [ev.verify_repaired||0,'verify repaired'],[ev.split||0,'splits'],[ev.rewritten||0,'rewrites'],
+              [p.qa_tests||0,'QA tests'],[(p.spec_reviews||[]).length,'spec reviews'],[(p.lessons||[]).length,'new lessons']];
     const dg=Object.fromEntries(Object.entries(p.diagnoses||{}).map(([k,v])=>[DIAG_ES[k]||k,v]));
-    const hist=(obj,col)=>{ const en=Object.entries(obj); const mx=Math.max(...en.map(e=>e[1]),1); return en.length? en.map(([k,v])=>`<div class="r"><span>${esc(k)}</span><div class="t"><div style="width:${(v/mx*100).toFixed(1)}%;background:${col}"></div></div><span class="num" style="text-align:right">${v}</span></div>`).join('') : '<div class="empty">sin fallos diagnosticados</div>'; };
-    b.innerHTML=`<div class="chips"><span class="chip">stack · ${esc(ps.stack||'–')}</span><span class="chip">ronda de arreglos · ${ps.fix_round||0}</span>${acc||'<span class="chip">aceptación · pendiente</span>'}</div>
+    const hist=(obj,col)=>{ const en=Object.entries(obj); const mx=Math.max(...en.map(e=>e[1]),1); return en.length? en.map(([k,v])=>`<div class="r"><span>${esc(k)}</span><div class="t"><div style="width:${(v/mx*100).toFixed(1)}%;background:${col}"></div></div><span class="num" style="text-align:right">${v}</span></div>`).join('') : '<div class="empty">no failures diagnosed</div>'; };
+    b.innerHTML=`<div class="chips"><span class="chip">stack · ${esc(ps.stack||'–')}</span><span class="chip">fix round · ${ps.fix_round||0}</span>${acc||'<span class="chip">acceptance · pending</span>'}</div>
       <div class="kpis">${kp.map(([n,l])=>`<div><div class="n">${n}</div><div class="l">${l}</div></div>`).join('')}</div>
-      <div class="sub3">Diagnóstico de fallos</div><div class="hist" style="margin-bottom:18px">${hist(dg,C.rose)}</div>
-      ${(p.lessons||[]).length?`<div class="sub3">Lecciones de este run</div><pre style="margin-bottom:18px">${esc(p.lessons.map(x=>'· '+x).join('\n'))}</pre>`:''}
-      <div class="sub3">Smoke test</div><pre>${esc(ps.smoke_cmd||'sin smoke_cmd declarado')}</pre>`;
+      <div class="sub3">Failure diagnosis</div><div class="hist" style="margin-bottom:18px">${hist(dg,C.rose)}</div>
+      ${(p.lessons||[]).length?`<div class="sub3">Lessons from this run</div><pre style="margin-bottom:18px">${esc(p.lessons.map(x=>'· '+x).join('\n'))}</pre>`:''}
+      <div class="sub3">Smoke test</div><pre>${esc(ps.smoke_cmd||'no smoke_cmd declared')}</pre>`;
   } else if(TAB==='tree'){
     const pipOf=n=>{ const a=Math.min(n.attempts,3); let h=''; for(let i=1;i<=3;i++){ const cls=i<=a?(n.status==='done'?'ok':(n.status==='blocked'?'fail':'on')):''; h+=`<i class="${cls}"></i>`; } return `<span class="pips">${h}</span>`; };
-    b.innerHTML='<table><tr><th>nodo</th><th>estado</th><th>int.</th><th>título</th></tr>'+s.nodes.map(n=>
+    b.innerHTML='<table><tr><th>node</th><th>state</th><th>att.</th><th>title</th></tr>'+s.nodes.map(n=>
       `<tr><td class="mono">${'<span style="display:inline-block;width:'+(n.depth*12)+'px"></span>'}${esc(n.id)}</td>
        <td><span class="st ${esc(n.status)}"><i></i>${esc(STATUS_ES[n.status]||n.status)}</span></td>
        <td>${pipOf(n)}</td>
@@ -525,29 +525,29 @@ function renderTab(s,m){
     const EVCOL={task_started:C.amber,task_done:C.ok,task_blocked:C.bad,task_split:C.split,task_rewritten:C.rose,verify_repaired:C.teal,plan_created:C.blue,milestone_expanded:C.blue,
       task_diagnosed:C.rose,gate_failed:C.bad,acceptance:C.white,fix_planned:C.amber,spec_reviewed:C.blue,acceptance_written:C.teal,
       acceptance_progress:C.teal,lesson_learned:C.amber,acceptance_tests_revised:C.rose,run_finished:C.white,milestone_complete:C.ok};
-    const EVLBL={task_started:'arranca',task_done:'terminado',task_blocked:'bloqueado',task_split:'dividido',task_rewritten:'reescrito',verify_repaired:'verify reparado',plan_created:'plan creado',milestone_expanded:'nuevo hito',
-      task_diagnosed:'diagnóstico',gate_failed:'gate falló',acceptance:'aceptación',fix_planned:'ronda de arreglos',spec_reviewed:'spec revisada',
-      acceptance_written:'QA escribió tests',acceptance_progress:'tests de aceptación',lesson_learned:'lección aprendida',
-      acceptance_tests_revised:'QA corrigió tests',run_finished:'run terminado',milestone_complete:'proyecto completo'};
+    const EVLBL={task_started:'started',task_done:'done',task_blocked:'blocked',task_split:'split',task_rewritten:'rewritten',verify_repaired:'verify repaired',plan_created:'plan created',milestone_expanded:'new milestone',
+      task_diagnosed:'diagnosis',gate_failed:'gate failed',acceptance:'acceptance',fix_planned:'fix round',spec_reviewed:'spec reviewed',
+      acceptance_written:'QA wrote tests',acceptance_progress:'acceptance tests',lesson_learned:'lesson learned',
+      acceptance_tests_revised:'QA fixed tests',run_finished:'run finished',milestone_complete:'project complete'};
     const ev=s.events.slice().reverse().slice(0,30);
     b.innerHTML= ev.length? ev.map(e=>{
       let id=e.id||(e.children? e.parent+' → '+e.children.join(', '):e.parent)||'';
       if(e.event==='task_diagnosed') id+=' · '+(DIAG_ES[e.kind]||e.kind);
-      if(e.event==='acceptance') id=(e.ok?'OK':'FALLA')+' · ronda '+(e.round||0);
-      if(e.event==='fix_planned') id='ronda '+e.round+' · '+e.count+' tareas';
+      if(e.event==='acceptance') id=(e.ok?'OK':'FAIL')+' · round '+(e.round||0);
+      if(e.event==='fix_planned') id='round '+e.round+' · '+e.count+' tasks';
       if(e.event==='acceptance_progress') id=`${e.passed}/${e.total} · ${e.id}`;
-      if(e.event==='spec_reviewed') id= e.issues? `${e.issues} problemas` : 'aprobada';
+      if(e.event==='spec_reviewed') id= e.issues? `${e.issues} issues` : 'approved';
       if(e.event==='acceptance_written') id=`${e.tests} tests`;
       if(e.event==='lesson_learned') id=(e.lesson||'').slice(0,60);
-      return `<div class="ev"><span class="t mono">${esc((e.ts||'').slice(11,19))}</span><span class="d" style="background:${EVCOL[e.event]||C.pend}"></span><div><span>${esc(EVLBL[e.event]||e.event)}</span> <span class="n mono">${esc(id)}</span></div></div>`;}).join('') : '<div class="empty">sin eventos</div>';
+      return `<div class="ev"><span class="t mono">${esc((e.ts||'').slice(11,19))}</span><span class="d" style="background:${EVCOL[e.event]||C.pend}"></span><div><span>${esc(EVLBL[e.event]||e.event)}</span> <span class="n mono">${esc(id)}</span></div></div>`;}).join('') : '<div class="empty">no events</div>';
   } else if(TAB==='hist'){
     const hist=(obj,col,lab)=>{ const en=Object.entries(obj); const mx=Math.max(...en.map(e=>e[1]),1); return en.length? en.map(([k,v])=>`<div class="r"><span>${lab(k)}</span><div class="t"><div style="width:${(v/mx*100).toFixed(1)}%;background:${col}"></div></div><span class="num" style="text-align:right">${v}</span></div>`).join('') : '<div class="empty">–</div>'; };
-    b.innerHTML=`<div class="hist" style="margin-bottom:22px">${hist(m.attempts_hist,C.amber,k=>k+(k==='1'?' intento':' intentos'))}</div>
+    b.innerHTML=`<div class="hist" style="margin-bottom:22px">${hist(m.attempts_hist,C.amber,k=>k+(k==='1'?' attempt':' attempts'))}</div>
       <div class="panel" style="margin-bottom:0"><h3 style="margin-top:6px">Profundidad</h3></div>
       <div class="hist">${hist(m.depth_hist,C.split,k=>'nivel '+k)}</div>`;
   } else if(TAB==='log'){
     const se=m.series;
-    b.innerHTML=(se.last_verify_output?`<div class="errbox"><h4>Última salida de verify que falló</h4><pre>${esc(se.last_verify_output)}</pre></div>`:'')+
+    b.innerHTML=(se.last_verify_output?`<div class="errbox"><h4>Last failing verify output</h4><pre>${esc(se.last_verify_output)}</pre></div>`:'')+
       `<pre>${esc((s.run.last_lines||[]).join('\n'))}</pre>`;
   }
 }
@@ -568,10 +568,10 @@ function render(j){
   const tiles=[
     {k:'CPU forge', series:sv('forge_cpu'), color:C.white, unit:'%', dec:1, fmt:v=>f(v,1)+'<small>%</small>'},
     {k:'RAM llama', series:H.map(p=>p.llama_rss/1024), color:C.blue, unit:' GB', dec:2, fmt:v=>f(v,1)+'<small>GB</small>'},
-    {k:'Memoria sistema', series:sv('mem_used'), color:C.teal, unit:' GB', dec:1, fmt:v=>f(v,1)+'<small>GB</small>'},
-    {k:'Latencia turno', llm:1, series:m.series.turn_dt, color:C.amber, unit:' s', dec:1, fmt:v=>f(v,1)+'<small>s</small>'},
-    {k:'Velocidad', llm:1, series:m.series.tok_s, color:C.teal, unit:' tok/s', dec:1, fmt:v=>f(v,0)+'<small>tok/s</small>'},
-    {k:'Contexto', llm:1, series:m.series.prompt_tok, color:C.rose, unit:' tok', dec:0, fmt:v=>f(v/1000,1)+'<small>k tok</small>'},
+    {k:'System memory', series:sv('mem_used'), color:C.teal, unit:' GB', dec:1, fmt:v=>f(v,1)+'<small>GB</small>'},
+    {k:'Turn latency', llm:1, series:m.series.turn_dt, color:C.amber, unit:' s', dec:1, fmt:v=>f(v,1)+'<small>s</small>'},
+    {k:'Speed', llm:1, series:m.series.tok_s, color:C.teal, unit:' tok/s', dec:1, fmt:v=>f(v,0)+'<small>tok/s</small>'},
+    {k:'Context', llm:1, series:m.series.prompt_tok, color:C.rose, unit:' tok', dec:0, fmt:v=>f(v/1000,1)+'<small>k tok</small>'},
   ];
   const host=$('tiles');
   host.classList.toggle('idle', s.run_state!=='running');
@@ -586,7 +586,7 @@ function render(j){
     if(!valEl.dataset.hover) valEl.innerHTML= last==null? '–' : t.fmt(last);
     const sub=el.querySelector('[data-sub]');
     if(!sub.dataset.hover){ const mn=t.series.length?Math.min(...t.series):null, mx=t.series.length?Math.max(...t.series):null;
-      sub.textContent= last==null?'sin datos': (t.llm && s.run_state!=='running' ? `último turno del run · máx ${f(mx,t.dec)}` : `mín ${f(mn,t.dec)} · máx ${f(mx,t.dec)}`); }
+      sub.textContent= last==null?'no data': (t.llm && s.run_state!=='running' ? `last turn of the run · max ${f(mx,t.dec)}` : `min ${f(mn,t.dec)} · max ${f(mx,t.dec)}`); }
     ghost(el, t.series, t.color, t.fmt);
   });
 }
@@ -598,13 +598,13 @@ async function tick(){
     const j=await r.json();
     const st=j.snap&&j.snap.run_state, L=$('live');
     L.classList.remove('stale','fin','stop');
-    if(st==='finished'){ L.classList.add('fin'); $('livetxt').textContent=`run terminado · ${f(j.snap.run.finished_min,1)} min`; }
-    else if(st==='stopped'){ L.classList.add('stop'); $('livetxt').textContent='run detenido'; }
-    else if(st==='idle'){ L.classList.add('fin'); $('livetxt').textContent='sin run'; }
-    else $('livetxt').textContent='en vivo';
+    if(st==='finished'){ L.classList.add('fin'); $('livetxt').textContent=`run finished · ${f(j.snap.run.finished_min,1)} min`; }
+    else if(st==='stopped'){ L.classList.add('stop'); $('livetxt').textContent='run stopped'; }
+    else if(st==='idle'){ L.classList.add('fin'); $('livetxt').textContent='no run'; }
+    else $('livetxt').textContent='live';
     lastState=j; render(j);
   }catch(e){
-    $('live').classList.add('stale'); $('livetxt').textContent='sin conexión';
+    $('live').classList.add('stale'); $('livetxt').textContent='offline';
   }
 }
 document.getElementById('tabs').addEventListener('click',e=>{

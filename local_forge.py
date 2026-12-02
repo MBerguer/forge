@@ -30,6 +30,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
+__version__ = "0.3.0"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -1514,6 +1515,7 @@ def print_status(root: pathlib.Path):
 
 def main():
     ap = argparse.ArgumentParser(prog="local-forge", description="Autonomous Recursive Divide-and-Conquer Local Coding Engine")
+    ap.add_argument("--version", action="version", version=f"local-forge {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_plan = sub.add_parser("plan", help="Generate SPEC.md, CONTRACT.md, and atomic DAG .forge/tasks.json")
