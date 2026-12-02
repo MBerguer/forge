@@ -164,6 +164,45 @@ check("intake: prompt beats model", cfg3["stack"] == "python" and cfg3["hours"] 
 C0 = {"restarts": 0, "unblocks": 0, "accept_retries": 0}
 check("decide: done", fa.decide(0, C0)[0] == "finish")
 check("decide: blocked retries", fa.decide(2, C0)[0] == "restart_unblock" and fa.decide(2, {**C0, "unblocks": 2})[0] == "finish")
+# Self-repair: diagnosis from evidence, the Architect as fallback, re-plan, planner lessons
+check("signature ignores numbers and temp paths", lf.error_signature("FAIL at /tmp/abc123/x.go:12 in 0.31s")
+      == lf.error_signature("FAIL at /tmp/zz9/x.go:40 in 1.02s") and lf.error_signature("a") != lf.error_signature("b"))
+check("evidence: same error after code changed is stuck", lf.evidence_kind("weird failure", ("s", "f1"), ("s", "f2")) == "stuck")
+check("evidence: unchanged code stays unknown", lf.evidence_kind("weird failure", ("s", "f1"), ("s", "f1")) is None)
+check("evidence: known pattern wins", lf.evidence_kind("TypeError: x is not a function", ("s", "f1"), ("s", "f2")) == "interface_mismatch")
+_G = pathlib.Path(tempfile.mkdtemp())
+subprocess.run("git init -q && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init", shell=True, cwd=_G)
+(_G / "impl.py").write_text("import sys; sys.exit(1)\n")
+_bad = "touch made-by-check.txt; cd /nonexistent-forge-dir && python3 impl.py"
+_rc, _o, _e = lf.run_sh(_bad, _G)
+check("stuck proof: same error without the code", lf.same_error_without_code(_G, _bad, lf.error_signature((_o + "\n" + _e).strip()))
+      and (_G / "impl.py").exists() and not subprocess.run("git stash list", shell=True, cwd=_G, capture_output=True, text=True).stdout)
+_rc, _o, _e = lf.run_sh("python3 impl.py; echo code-ran; exit 1", _G)
+check("stuck proof: a different error without the code is not stuck",
+      not lf.same_error_without_code(_G, "python3 impl.py; echo code-ran; exit 1", lf.error_signature((_o + "\n" + _e).strip()))
+      and (_G / "impl.py").exists())
+_orig_llm = lf.call_llm
+lf.call_llm = lambda *a, **k: ({"content": '{"kind": "verify_broken"}'}, None, {}, 0)
+check("classify: unknown error goes to the Architect", lf.classify_failure("u", "m", {"verify_cmd": "x"}, "strange") == "verify_broken")
+lf.call_llm = lambda *a, **k: ({"content": '{"kind": "banana"}'}, None, {}, 0)
+check("classify: invalid answer falls back to logic", lf.classify_failure("u", "m", {"verify_cmd": "x"}, "strange") == "logic")
+lf.call_llm = lambda *a, **k: ({"content": '{"lesson": "Run check commands from the project root and never cd to an absolute path."}'}, None, {}, 0)
+_rule = lf.learn_planner_lesson("u", "m", {"title": "t"}, "cd /root/x && go test", "go test ./...", "cd: no such file")
+check("planner lesson saved and shown to the Architect", _rule and "never cd to an absolute path" in lf.planner_lessons())
+_RP = pathlib.Path(tempfile.mkdtemp()); (_RP / ".forge").mkdir(); (_RP / ".forge" / "CONTRACT.md").write_text("c")
+lf.call_llm = lambda *a, **k: ({"content": '[{"title":"a","description":"d","verify_cmd":"true"},{"title":"b","description":"d","verify_cmd":"true"}]'}, None, {}, 0)
+_tk = [{"id": "T1", "title": "x", "description": "d", "depends_on": [], "files_owned": [], "verify_cmd": "false", "depth": 2,
+        "status": "blocked", "attempts": 3, "max_attempts": 3, "last_error": "e"},
+       {"id": "T2", "title": "y", "description": "d", "depends_on": ["T1"], "files_owned": [], "verify_cmd": "true", "depth": 0,
+        "status": "pending", "attempts": 0, "max_attempts": 3}]
+_ids = lf.replan_blocked(_RP, "u", "m", _tk)
+check("replan: blocked node gets a new approach", _ids == ["T1"] and _tk[0]["status"] == "split"
+      and [t["status"] for t in _tk[1:3]] == ["pending", "pending"] and _tk[1]["depth"] == 2)
+check("replan: dependents wait for the new approach", _tk[-1]["id"] == "T2" and _tk[-1]["depends_on"] == [_tk[2]["id"]])
+lf.call_llm = _orig_llm
+check("decide: re-plan after retries while time is left", fa.decide(2, {**C0, "unblocks": 2, "hours_left": 5})[0] == "restart_replan"
+      and fa.decide(2, {**C0, "unblocks": 2, "hours_left": 0.5})[0] == "finish"
+      and fa.decide(2, {**C0, "unblocks": 2, "replans": 3, "hours_left": 5})[0] == "finish")
 _DP = pathlib.Path(tempfile.mkdtemp()); (_DP / ".forge").mkdir()
 (_DP / ".forge" / "tasks.json").write_text('{"tasks":[{"status":"done"},{"status":"split"},{"status":"done"},{"status":"blocked"}]}')
 check("supervisor: counts done tasks for progress", fa.done_count(_DP) == 2)

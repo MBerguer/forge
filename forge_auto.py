@@ -40,6 +40,7 @@ MAX_CRASH_RESTARTS = 8
 BACKOFF_BASE = float(os.environ.get("FORGE_BACKOFF_BASE", "30"))  # seconds; doubles per crash, capped at 10 min
 MAX_UNBLOCKS = 2  # blocked runs in a row that finish no task; a run that makes progress resets the count
 MAX_ACCEPT_RETRIES = 1
+MAX_REPLANS = 3  # after the retries run out, the Architect re-plans the blocked part, while at least an hour is left
 
 
 def _lf():
@@ -503,7 +504,11 @@ def decide(code: int, c: dict) -> tuple[str, str]:
     if code == lf.EXIT_LOCKED:
         return "wait", "another run holds the lock"
     if code == lf.EXIT_BLOCKED:
-        return ("restart_unblock", "blocked nodes get another ladder") if c["unblocks"] < MAX_UNBLOCKS else ("finish", "blocked")
+        if c["unblocks"] < MAX_UNBLOCKS:
+            return "restart_unblock", "blocked nodes get another ladder"
+        if c.get("replans", 0) < MAX_REPLANS and c.get("hours_left", 0) >= 1:
+            return "restart_replan", "retries ran out, the Architect re-plans the blocked part"
+        return "finish", "blocked"
     if code == lf.EXIT_ACCEPT_FAIL:
         return ("restart_reset_fix", "acceptance gets new fix rounds") if c["accept_retries"] < MAX_ACCEPT_RETRIES else ("finish", "acceptance failed")
     return ("restart", f"crash or stall (exit {code})") if c["restarts"] < MAX_CRASH_RESTARTS else ("finish", "too many crashes")
@@ -523,7 +528,7 @@ def cmd_supervise(args) -> int:
     t0 = time.time()
     deadline = t0 + args.hours * 3600
     sup.update({"pid": os.getpid(), "state": "running", "phase": "starting", "started": now_iso(), "deadline_ts": deadline,
-                "restarts": sup.get("restarts", 0), "unblocks": 0, "accept_retries": 0, "history": sup.get("history", [])[-30:]})
+                "restarts": sup.get("restarts", 0), "unblocks": 0, "replans": 0, "accept_retries": 0, "history": sup.get("history", [])[-30:]})
     write_json(sup_path, sup)
 
     def save(**kw):
@@ -562,6 +567,7 @@ def cmd_supervise(args) -> int:
     # 2. Run, watch, decide.
     n = 0
     # A resumed project may hold blocked nodes from an earlier run: give them a fresh ladder on the first run.
+    replan_next = False
     unblock_next = any(t.get("status") == "blocked" for t in read_json(project / ".forge" / "tasks.json", {}).get("tasks") or [])
     while time.time() < deadline:
         if not ensure_llm(api):
@@ -575,13 +581,15 @@ def cmd_supervise(args) -> int:
             cmd.append("--continuous")
         if unblock_next:
             cmd.append("--unblock")
+        if replan_next:
+            cmd.append("--replan")
         log = project / ".forge" / f"run-sup-{n:02d}.log"
         done_before = done_count(project)
         with log.open("ab") as fh:
             child = subprocess.Popen(cmd, cwd=str(project), stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                      start_new_session=True, env={**os.environ, "PYTHONUNBUFFERED": "1"})
         save(phase="running", child_pid=child.pid, run_log=log.name)
-        unblock_next = False
+        unblock_next = replan_next = False
         while child.poll() is None:
             time.sleep(20)
             if stalled(project, log, args.stall_minutes):
@@ -593,6 +601,7 @@ def cmd_supervise(args) -> int:
         if code == lf.EXIT_BLOCKED and done_count(project) > done_before and sup["unblocks"]:
             note(f"run {n} finished {done_count(project) - done_before} task(s) before it blocked, so the retry count starts again")
             sup["unblocks"] = 0
+        sup["hours_left"] = round(max(0.0, (deadline - time.time()) / 3600), 2)
         action, why = decide(code, sup)
         save(last_exit=code, last_decision=f"{action}: {why}")
         if action == "finish":
@@ -605,6 +614,11 @@ def cmd_supervise(args) -> int:
             sup["unblocks"] += 1
             unblock_next = True
             note(f"run {n} ended with blocked nodes, retrying them ({sup['unblocks']}/{MAX_UNBLOCKS})")
+        elif action == "restart_replan":
+            sup["replans"] = sup.get("replans", 0) + 1
+            sup["unblocks"] = 0
+            replan_next = True
+            note(f"run {n} ended blocked after every retry, the Architect re-plans it ({sup['replans']}/{MAX_REPLANS})")
         elif action == "restart_reset_fix":
             sup["accept_retries"] += 1
             state = lf.load_tasks(project)

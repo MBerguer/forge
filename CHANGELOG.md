@@ -2,6 +2,15 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-02
+
+### Added
+- Diagnosis from evidence. When the same error comes back after the code changed, forge runs the check again with the code removed. If the error is still the same, the code is not the cause, and forge repairs the check instead of splitting the task.
+- Errors that match no known pattern go to the Architect, which says if the code, the check command or a dependency is at fault. Before, they were all treated as logic errors.
+- Re-planning. When blocked work runs out of retries and at least an hour is left, the Architect plans a new approach for it (up to 3 times). Before, the supervisor stopped.
+- Rules for the Architect. When a check command was wrong and its repair worked, forge saves a general rule and shows it in every later plan, split, rewrite and repair.
+- Resumed projects retry their blocked tasks on the first run.
+
 ## [0.3.2] - 2026-12-02
 
 ### Fixed

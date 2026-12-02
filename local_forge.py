@@ -16,6 +16,7 @@ Zero external dependencies (Python 3.11+ stdlib only).
 import argparse
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 import pathlib
@@ -30,7 +31,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.3.2"
+__version__ = "0.4.0"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -627,20 +628,85 @@ FAILURE_HINTS = {
     "interface_mismatch": "The code calls a name or shape that does not exist. Use the exact exports shown in the dependency code and CONTRACT.",
     "verify_broken": "The verify command itself is broken (syntax or bad path).",
     "logic": "The code runs but gives the wrong result. Split into smaller steps that isolate the wrong behavior.",
+    "stuck": "The same error came back after the code changed, so the code is not the cause. The verify command or "
+             "the environment is wrong (bad path, wrong directory, wrong test name, missing setup). Fix the command.",
 }
-VERIFY_FAULTS = {"fake_pass", "timeout", "verify_broken"}   # remedy: repair the verify_cmd
-NO_SPLIT = {"missing_dependency", "interface_mismatch", "gate"}  # remedy: rewrite, skip the split
+VERIFY_FAULTS = {"fake_pass", "timeout", "verify_broken", "stuck"}   # remedy: repair the verify_cmd
+NO_SPLIT = {"missing_dependency", "interface_mismatch", "gate", "stuck"}  # remedy: rewrite, skip the split
+LLM_KINDS = ("logic", "verify_broken", "missing_dependency", "interface_mismatch")
 
 
-def diagnose_failure(err: str) -> str:
+def match_failure(err: str) -> str | None:
+    """The known error shapes. None means no pattern matched."""
     for name, rx in FAILURE_CLASSES:
         if rx.search(err or ""):
             return name
-    return "logic"
+    return None
 
 
-def with_diagnosis(err: str) -> str:
-    kind = diagnose_failure(err)
+def diagnose_failure(err: str) -> str:
+    return match_failure(err) or "logic"
+
+
+def error_signature(err: str) -> str:
+    """The error with the noise removed (numbers, temp paths, timings), so two runs of the same failure compare equal."""
+    lines = (err or "").strip().splitlines()[-20:]
+    text = "\n".join(lines)
+    text = re.sub(r"/(?:private/)?(?:var|tmp)/\S+", "<tmp>", text)
+    text = re.sub(r"0x[0-9a-fA-F]+|\d+(?:\.\d+)?", "#", text)
+    return hashlib.sha1(text.encode("utf-8", "ignore")).hexdigest()
+
+
+def code_fingerprint(root: pathlib.Path) -> str:
+    return hashlib.sha1(capture_attempt_diff(root, limit=10**7).encode("utf-8", "ignore")).hexdigest()
+
+
+def evidence_kind(err: str, prev: tuple | None, cur: tuple) -> str | None:
+    """Diagnosis from evidence. prev and cur are (error_signature, code_fingerprint) of two attempts in a row.
+    The same error after the code changed means the code is not the cause."""
+    known = match_failure(err)
+    if known not in (None, "logic"):
+        return known
+    if prev and prev[0] == cur[0] and prev[1] != cur[1]:
+        return "stuck"
+    return known
+
+
+def same_error_without_code(root: pathlib.Path, cmd: str, sig: str) -> bool:
+    """Proof for 'stuck': run the check with the worker's changes stashed. The same error without the code
+    means the code is not the cause. The changes are restored afterwards."""
+    rc, out, _ = run_sh("git stash push -u -q -- . ':!.forge'", root)
+    if rc != 0:
+        return False
+    try:
+        _, vout, verr = run_sh(cmd, root, timeout=120)
+        return error_signature((vout + "\n" + verr).strip()) == sig
+    finally:
+        # Drop whatever the check created on the clean tree, then bring the worker's changes back.
+        run_sh("git checkout -q -- . 2>/dev/null; git clean -fdq -e .forge", root)
+        prc, _, perr = run_sh("git stash pop -q", root)
+        if prc != 0:
+            print(f"[forge] could not restore the worker's changes from git stash: {perr.strip()[:200]}", flush=True)
+
+
+def classify_failure(api_url: str, model: str, task: dict, err: str) -> str:
+    """For an error no pattern knows: the Architect says if the code, the command or a dependency is at fault."""
+    sys_prompt = (
+        "A coding task failed its check. Classify the cause of the error. Answer with one kind:\n"
+        "- logic: the code runs but gives a wrong result\n"
+        "- verify_broken: the check command itself is wrong (bad path, wrong directory, wrong test name, bad syntax)\n"
+        "- missing_dependency: a package, module or tool is not installed\n"
+        "- interface_mismatch: the code calls a name or shape that does not exist\n"
+        'Output ONLY JSON: {"kind": "..."}'
+    )
+    user = f"Check command:\n{task.get('verify_cmd', '')}\n\nError:\n{(err or '')[-2000:]}\n\nReturn ONLY the JSON object."
+    msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}], max_tokens=256)
+    kind = str(_parse_json_obj(msg.get("content") or "").get("kind", "")).strip()
+    return kind if kind in LLM_KINDS else "logic"
+
+
+def with_diagnosis(err: str, kind: str | None = None) -> str:
+    kind = kind or diagnose_failure(err)
     return f"DIAGNOSIS: {kind}. {FAILURE_HINTS[kind]}\n\n{err}"
 
 
@@ -724,7 +790,8 @@ def repair_verify(root: pathlib.Path, api_url: str, model: str, task: dict, err:
         "You repair a broken verification command. The worker's code may be fine; the verify command is wrong.\n"
         'Output ONLY a JSON object: {"verify_cmd": "..."}.\n'
         f"Stack: {stack['id']}. {stack['rules']} "
-        "The command must exit 0 on success and terminate (no servers left running)."
+        "The command must exit 0 on success and terminate (no servers left running). It runs in the project root."
+        + (f"\n{planner_lessons()}" if planner_lessons() else "")
     )
     user_prompt = (
         f"Shared Contract:\n{contract[:3000]}\n\nProject files:\n{files[:2000]}\n\n"
@@ -748,6 +815,7 @@ def rewrite_task(root: pathlib.Path, api_url: str, model: str, task: dict, err: 
         "You rewrite a task that keeps failing. Make the description concrete and small, and make the verify_cmd "
         f"a fast, valid, terminating check for stack {stack['id']}. {stack['rules']} Keep the same files_owned.\n"
         'Output ONLY a JSON object: {"description": "...", "verify_cmd": "..."}.'
+        + (f"\n{planner_lessons()}" if planner_lessons() else "")
     )
     user_prompt = (
         f"Shared Contract:\n{contract[:3000]}\n\nProject files:\n{files[:2000]}\n\n"
@@ -761,6 +829,30 @@ def rewrite_task(root: pathlib.Path, api_url: str, model: str, task: dict, err: 
     if not obj.get("description") or not obj.get("verify_cmd"):
         raise ValueError("rewrite missing description or verify_cmd")
     return obj
+
+
+def replan_blocked(root: pathlib.Path, api_url: str, model: str, tasks: list[dict]) -> list[str]:
+    """Every remedy failed on these nodes. The Architect plans a different approach for each, in place."""
+    done = []
+    for task in [t for t in tasks if t.get("status") == "blocked"]:
+        err = (f"REPLAN: this task failed every remedy (repair, split and rewrite). Take a different approach. "
+               f"Do not reuse the same verify_cmd.\n\n{task.get('last_error', '')}")
+        try:
+            children = split_task_recursively(root, api_url, model, task, err, "")
+        except Exception as e:
+            print(f"[forge] replan failed for {task['id']}: {e}", flush=True)
+            children = []
+        if not children:
+            continue
+        for c in children:
+            c["depth"] = task.get("depth", 0)  # a new approach gets the full ladder again
+        task["status"] = "split"
+        task["replanned"] = True
+        idx = tasks.index(task)
+        tasks[idx + 1: idx + 1] = children
+        rewire_dependencies(tasks, task["id"], children[-1]["id"])
+        done.append(task["id"])
+    return done
 
 
 def rewire_dependencies(tasks: list[dict], parent_id: str, last_child_id: str):
@@ -809,6 +901,7 @@ def run_plan(root: pathlib.Path, api_url: str, model: str, idea_text: str, stack
         f"- Tests: {TEST_RULE}\n"
         "- Keep each task small enough for a focused local coding worker with a fresh 4K-token context."
         + (f"\n- {fq.lessons_block(stack['id'])}" if fq.lessons_block(stack["id"]) else "")
+        + (f"\n- {planner_lessons()}" if planner_lessons() else "")
     )
     user_prompt = (
         f"Project Idea:\n{idea_text}\n\n"
@@ -1019,6 +1112,28 @@ def review_acceptance_tests(root: pathlib.Path, api_url: str, model: str, failin
     return changed
 
 
+PLANNER_LESSONS = "_planner"
+
+
+def planner_lessons() -> str:
+    items = fq.load_lessons(PLANNER_LESSONS)
+    return ("Rules learned from earlier runs about task and command design (follow them):\n"
+            + "\n".join(f"- {i}" for i in items)) if items else ""
+
+
+def learn_planner_lesson(api_url: str, model: str, task: dict, old_cmd: str, new_cmd: str, err: str) -> str:
+    """A verify command was wrong and its repair worked: one rule for the Architect, kept across runs and stacks."""
+    sys_prompt = (
+        "A planner wrote a check command that was wrong. It was repaired and then worked. Write ONE general rule for "
+        "writing check commands, in one sentence, so a planner never makes this mistake again. No project names. "
+        'Output ONLY JSON: {"lesson": "..."}'
+    )
+    user = f"Wrong command:\n{old_cmd}\n\nIts error:\n{err[-1200:]}\n\nRepaired command:\n{new_cmd}\n\nReturn ONLY the JSON object."
+    msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}], max_tokens=512)
+    lesson = str(_parse_json_obj(msg.get("content") or "").get("lesson", "")).strip()
+    return lesson if fq.add_lesson(PLANNER_LESSONS, lesson) else ""
+
+
 def learn_lesson(api_url: str, model: str, stack: dict, task: dict, first_err: str) -> str:
     """After a node failed and then passed: one general lesson for this stack, kept across runs."""
     sys_prompt = (
@@ -1044,6 +1159,7 @@ def split_task_recursively(root: pathlib.Path, api_url: str, model: str, task: d
         '  "id", "title", "description", "depends_on", "files_owned", "verify_cmd".\n'
         f'Use IDs "{task["id"]}.1", "{task["id"]}.2", etc. The first child inherits depends_on={task["depends_on"]}; '
         "each subsequent child depends on the previous child. verify_cmd MUST terminate cleanly (never hang)."
+        + (f"\n{planner_lessons()}" if planner_lessons() else "")
     )
     user_prompt = (
         f"Shared Contract:\n{contract[:4000]}\n\n"
@@ -1308,12 +1424,21 @@ def acquire_lock(root: pathlib.Path):
 
 
 def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_model: str, max_hours: float, max_depth: int, continuous: bool, unblock: bool = False, stack_override: str | None = None,
-             architect_api_url: str | None = None, max_fix_rounds: int = 2, max_milestones: int = 8):
+             architect_api_url: str | None = None, max_fix_rounds: int = 2, max_milestones: int = 8, replan: bool = False):
     ensure_git(root)
     stack = resolve_stack(root, override=stack_override)
     arch_url = architect_api_url or api_url
     lock_handle = acquire_lock(root)
     try:
+        if replan:
+            # Every retry failed on the blocked nodes: the Architect plans a new approach for each one.
+            state = load_tasks(root)
+            replanned = replan_blocked(root, arch_url, architect_model, state.get("tasks", []))
+            if replanned:
+                save_tasks(root, state)
+                log_event(root, "replanned", {"ids": replanned})
+                append_progress(root, f"Re-planned blocked nodes with a new approach: {', '.join(replanned)}")
+                print(f"[forge] Re-planned blocked nodes: {', '.join(replanned)}", flush=True)
         # Crash recovery: reset any stale in_progress nodes (and optionally blocked nodes)
         state = load_tasks(root)
         recovered = []
@@ -1445,6 +1570,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
             log_event(root, "task_started", {"id": task["id"], "depth": task["depth"], "title": task["title"][:120]})
 
             passed, last_err, first_err = False, "", ""
+            prev_ev = None
             lessons = fq.lessons_block(stack["id"])
             while task["attempts"] < task.get("max_attempts", 3) and time.time() < deadline:
                 task["attempts"] += 1
@@ -1461,15 +1587,31 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 if passed:
                     break
                 first_err = first_err or last_err
-                kind = diagnose_failure(last_err)
+                cur_ev = (error_signature(last_err), code_fingerprint(root))
+                kind = evidence_kind(last_err, prev_ev, cur_ev)
+                if kind == "stuck" and not same_error_without_code(root, task["verify_cmd"], cur_ev[0]):
+                    kind = match_failure(last_err)
+                prev_ev = cur_ev
+                if kind is None:
+                    # No pattern knows this error: ask the Architect once per distinct error.
+                    cache = task.setdefault("diag_cache", {})
+                    if cur_ev[0] not in cache:
+                        try:
+                            cache[cur_ev[0]] = classify_failure(arch_url, architect_model, task, last_err)
+                        except Exception as e:
+                            print(f"[forge] classify failed for {task['id']}: {e}", flush=True)
+                            cache[cur_ev[0]] = "logic"
+                    kind = cache[cur_ev[0]]
                 task["last_diagnosis"] = kind
                 log_event(root, "task_diagnosed", {"id": task["id"], "kind": kind, "attempt": task["attempts"]})
                 print(f"[forge] {task['id']} attempt {task['attempts']} failed verification. Diagnosis: {kind}", flush=True)
                 # Self-heal: a broken verify_cmd is fixed once by the Architect. It is not the worker's fault.
                 if kind in VERIFY_FAULTS and not task.get("verify_repaired"):
                     try:
-                        new_cmd = repair_verify(root, arch_url, architect_model, task, with_diagnosis(last_err))
+                        new_cmd = repair_verify(root, arch_url, architect_model, task, with_diagnosis(last_err, kind))
+                        task["verify_fix"] = {"old": task["verify_cmd"], "err": last_err[-1500:]}
                         task["verify_cmd"] = new_cmd
+                        prev_ev = None
                         task["verify_repaired"] = True
                         task["attempts"] = max(0, task["attempts"] - 1)  # the repair does not cost a worker attempt
                         log_event(root, "verify_repaired", {"id": task["id"]})
@@ -1486,6 +1628,14 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 committed = git_commit_all(root, f"forge({task['id']}): {task['title']}")
                 log_event(root, "task_done", {"id": task["id"], "attempts": task["attempts"], "committed": committed})
                 append_progress(root, f"PASS `{task['id']}` ({task['title']}) in {task['attempts']} attempt(s).")
+                fix = task.pop("verify_fix", None)
+                if fix:
+                    try:
+                        rule = learn_planner_lesson(arch_url, architect_model, task, fix["old"], task["verify_cmd"], fix["err"])
+                        if rule:
+                            log_event(root, "planner_lesson_learned", {"id": task["id"], "lesson": rule[:200]})
+                    except Exception as e:
+                        print(f"[forge] planner lesson failed: {e}", flush=True)
                 if first_err:
                     try:
                         lesson = learn_lesson(arch_url, architect_model, stack, task, first_err)
@@ -1501,10 +1651,10 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
             else:
                 attempt_diff = capture_attempt_diff(root)
                 git_rollback_working_tree(root)
-                kind = diagnose_failure(last_err)
+                kind = task.get("last_diagnosis") or diagnose_failure(last_err)
                 if task["depth"] < max_depth and kind not in NO_SPLIT:
                     try:
-                        children = split_task_recursively(root, arch_url, architect_model, task, with_diagnosis(last_err), attempt_diff)
+                        children = split_task_recursively(root, arch_url, architect_model, task, with_diagnosis(last_err, kind), attempt_diff)
                         if children:
                             task["status"] = "split"
                             idx = tasks.index(task)
@@ -1517,7 +1667,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 # Last rung before BLOCKED: rewrite description and verify once, with a fresh attempt budget.
                 if not task.get("rewritten"):
                     try:
-                        obj = rewrite_task(root, arch_url, architect_model, task, with_diagnosis(last_err), attempt_diff)
+                        obj = rewrite_task(root, arch_url, architect_model, task, with_diagnosis(last_err, kind), attempt_diff)
                         task["description"] = obj["description"]
                         task["verify_cmd"] = obj["verify_cmd"]
                         task["rewritten"] = True
@@ -1584,6 +1734,7 @@ def main():
     p_run.add_argument("--continuous", action="store_true", help="Keep expanding milestones until time budget expires or COMPLETE")
     p_run.add_argument("--prevent-sleep", action="store_true", help="Re-exec under macOS caffeinate -i to prevent sleep")
     p_run.add_argument("--unblock", action="store_true", help="Reset blocked nodes back to pending on startup")
+    p_run.add_argument("--replan", action="store_true", help="Ask the Architect for a new approach to each blocked node on startup")
     p_run.add_argument("--stack", choices=list(STACKS), help="Override the saved stack for this run")
     p_run.add_argument("--architect-api-url", default=os.environ.get("FORGE_ARCHITECT_API_URL"),
                        help="OpenAI-compatible endpoint for Architect roles (plan repair, split, rewrite, fixes). Default: --api-url")
@@ -1611,7 +1762,7 @@ def main():
         if args.prevent_sleep and shutil.which("caffeinate") and not os.environ.get("FORGE_CAFFEINATED"):
             env = {**os.environ, "FORGE_CAFFEINATED": "1"}
             os.execvpe("caffeinate", ["caffeinate", "-i", sys.executable, *sys.argv], env)
-        code = run_loop(root, args.api_url, args.architect_model, args.worker_model, args.hours, args.max_depth, args.continuous, unblock=args.unblock, stack_override=args.stack,
+        code = run_loop(root, args.api_url, args.architect_model, args.worker_model, args.hours, args.max_depth, args.continuous, unblock=args.unblock, replan=args.replan, stack_override=args.stack,
                  architect_api_url=args.architect_api_url, max_fix_rounds=args.max_fix_rounds, max_milestones=args.max_milestones)
         sys.exit(code)
     elif args.cmd == "status":

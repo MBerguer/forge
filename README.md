@@ -43,8 +43,8 @@ Frontier models can one-shot a small app. Local models cannot, but they can work
 - 🧩 **Small tasks with fresh context.** Each task sees the contract, its own files and the real code of its dependencies. A 35B local model stays fast and sharp at hour 15.
 - 🧪 **Tests first, from a separate role.** A QA role writes black-box acceptance tests before any code exists. Workers can never edit them, so the score cannot be faked.
 - ⚖️ **Tests are the only judge.** Every task owns a test. After each task a gate runs the full suite with the toolchain (`go test ./...`, `cargo test`, `node --test`, pytest). Skipped tests and "server not reachable" count as failures.
-- 🩺 **It fixes itself.** Every failure gets a diagnosis, and each diagnosis gets its own fix: repair the test, rewrite the task, or split it into smaller steps.
-- 🧠 **It learns.** When a task fails and then passes, forge writes a one-line lesson for that stack. The next project starts smarter.
+- 🩺 **It fixes itself.** Every failure gets a diagnosis, and each diagnosis gets its own fix: repair the test, rewrite the task, or split it into smaller steps. The diagnosis uses evidence: if the same error comes back after the code changed, and again with the code removed, the code is not the cause, so forge repairs the check. When every fix fails and time is left, the Architect re-plans that part with a new approach.
+- 🧠 **It learns.** When a task fails and then passes, forge writes a one-line lesson for that stack. When a check command was wrong, it writes a rule for the Architect. The next project starts smarter.
 - 🛟 **It does not die.** All state lives in git and `.forge/`. A supervisor restarts crashes, catches stalls and retries blocked work until the time budget ends.
 - 🔌 **Zero setup per project.** No config files, no flags. Say what you want and which language, in any words.
 
@@ -96,10 +96,12 @@ flowchart TD
   W --> V{"Task test<br/>+ project gate"}
   V -->|"pass"| C["git commit<br/>acceptance X/Y"]
   V -->|"fail"| D["Diagnose"]
-  D -->|"broken test"| W
+  D -->|"broken test<br/>or same error without the code"| W
   D -->|"wrong interface"| W
   D -->|"too hard"| S["Split into<br/>smaller tasks"]
   S --> W
+  D -->|"every fix failed"| P["Architect<br/>re-plans that part"]
+  P --> W
   C --> M{"More tasks?"}
   M -->|"yes"| W
   M -->|"no"| F{"Acceptance<br/>tests pass?"}
@@ -292,6 +294,7 @@ On one machine, parallel agents split the memory bandwidth and lose the prompt c
 - [x] One prompt to a supervised run
 - [x] Black-box acceptance tests written before code
 - [x] Lessons across runs
+- [x] Diagnosis from evidence and re-planning of blocked work
 - [x] Setup for T3 Code, OpenCode, Claude Code and Codex
 - [ ] Browser end-to-end tests for web UIs
 - [ ] Public bench results across models and machines
