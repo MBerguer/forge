@@ -32,6 +32,24 @@ def sh(cmd: str) -> str:
         return ""
 
 
+def pid_stats(pid: int) -> dict | None:
+    row = sh(f"ps -o pid=,pcpu=,rss=,etime= -p {int(pid)}").split()
+    if len(row) < 4:
+        return None
+    return {"pid": int(row[0]), "cpu": float(row[1]), "rss_mb": round(int(row[2]) / 1024, 1), "etime": row[3]}
+
+
+def forge_run_proc(root: pathlib.Path) -> dict | None:
+    """The run that holds this project's lock. Works for any launcher (CLI, supervisor) and per project."""
+    try:
+        pid = int((root / ".forge" / "forge.lock").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+    if "forge" not in sh(f"ps -o command= -p {pid}"):
+        return None
+    return pid_stats(pid)
+
+
 def proc_stats(pattern: str) -> dict | None:
     """First process whose full command line matches pattern, with CPU %, RSS MB and elapsed time."""
     out = sh(f"pgrep -f {subprocess.list2cmdline([pattern])} | head -1").strip()
@@ -143,6 +161,7 @@ def pipeline_state(root: pathlib.Path) -> dict:
         "smoke_cmd": _load("gate.json").get("smoke_cmd", ""),
         "fix_round": _load("tasks.json").get("fix_round", 0),
         "milestone": _load("tasks.json").get("milestone", 1),
+        "supervisor": {k: _load("supervisor.json").get(k) for k in ("state", "phase", "restarts", "unblocks", "last_decision", "deadline_ts")},
     }
 
 
@@ -158,7 +177,7 @@ def build_snapshot(root: pathlib.Path) -> dict:
     events = read_events(root)
     run_log = latest_run_log(root)
     run = parse_run_log(run_log)
-    forge = proc_stats("local-forge run")
+    forge = forge_run_proc(root)
     llama = proc_stats("llama-server")
     done_events = [e for e in events if e.get("event") == "task_done"]
     return {

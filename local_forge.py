@@ -27,7 +27,16 @@ import time
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
+
+# run exit codes, read by the supervisor in forge_auto.py
+EXIT_DONE = 0         # everything accepted; in continuous mode the audit found nothing more to do
+EXIT_BLOCKED = 2      # a node is blocked (or pending behind a blocked node)
+EXIT_ACCEPT_FAIL = 3  # acceptance failed and the fix rounds ran out
+EXIT_BUDGET = 4       # the time budget ran out with work left
+EXIT_LOCKED = 5       # another run holds the project lock
 DEFAULT_MODEL = os.environ.get("FORGE_MODEL", "qwen3.8-35b-a3b-distill")
 LMS_BIN = os.environ.get("LMS_BIN", str(pathlib.Path.home() / ".lmstudio/bin/lms"))
 
@@ -111,6 +120,7 @@ STACKS = {
         "verify_example": "npx tsc --noEmit && npx tsx tests/store.test.ts",
         "gate": [("npx tsc --noEmit", _has("tsconfig.json")), ("npx tsx --test --test-concurrency=1", _test_dirs)],
         "test_runner": r"npm (run )?test|npx (tsx|vitest|jest)\b|node --test",
+        "toolchain": "node --version && npx --version",
     },
     "node": {
         "markers": ["package.json"],
@@ -120,6 +130,7 @@ STACKS = {
         "verify_example": "node --check src/store.js && node --test tests/store.test.js",
         "gate": [("node --test --test-concurrency=1", _test_dirs)],
         "test_runner": r"node --test|npm (run )?test|npx (vitest|jest)\b",
+        "toolchain": "node --version",
     },
     "rust": {
         "markers": ["Cargo.toml"],
@@ -129,15 +140,17 @@ STACKS = {
         "verify_example": "cargo check && cargo test store::",
         "gate": [("cargo check", _has("Cargo.toml")), ("cargo test", _has("Cargo.toml"))],
         "test_runner": r"cargo (test|nextest)",
+        "toolchain": "cargo --version",
     },
     "go": {
         "markers": ["go.mod"],
-        "keywords": r"\bgolang\b",
+        "keywords": r"\bgolang\b|\b(en|in|with|con|using|usando) go\b|\bgo (backend|api|server|service|cli|project|proyecto)\b",
         "rules": "Go modules. Each package is one directory. Verify with `go vet ./...` and `go test ./<pkg>/...`. "
                  "Exported identifiers start with an uppercase letter. Handle every error value, never discard one with _.",
         "verify_example": "go vet ./... && go test ./store/...",
         "gate": [("go vet ./...", _has("go.mod")), ("go test ./...", _has("go.mod"))],
         "test_runner": r"go test",
+        "toolchain": "go version",
     },
     "python": {
         "markers": ["pyproject.toml", "requirements.txt", "setup.py"],
@@ -150,6 +163,7 @@ STACKS = {
             ("python -m pytest -q; r=$?; [ $r -eq 0 ] || [ $r -eq 5 ]", _python_tests),  # pytest exit 5 = no tests collected
         ],
         "test_runner": r"pytest|-m unittest",
+        "toolchain": "python3 --version && python3 -m pytest --version",
     },
     "java": {
         "markers": ["pom.xml"],
@@ -159,6 +173,7 @@ STACKS = {
         "verify_example": "mvn -q -DskipTests compile && mvn -q test -Dtest=StoreTest",
         "gate": [("mvn -q -DskipTests compile", _has("pom.xml")), ("mvn -q test", _has("pom.xml"))],
         "test_runner": r"mvn .*\btest\b|gradle.*\btest\b",
+        "toolchain": "mvn --version",
     },
     "generic": {
         "markers": [],
@@ -168,6 +183,7 @@ STACKS = {
         "verify_example": "the language's own compile or test command",
         "gate": [],
         "test_runner": None,
+        "toolchain": "true",
     },
 }
 
@@ -898,7 +914,7 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
 # =========================
 # PHASE 4: CONTINUOUS MILESTONE EXPANSION (15h MODE)
 # =========================
-def expand_next_milestone(root: pathlib.Path, api_url: str, model: str, milestone_num: int) -> list[dict]:
+def expand_next_milestone(root: pathlib.Path, api_url: str, model: str, milestone_num: int, stack: dict | None = None) -> list[dict]:
     """Inspect completed repo vs SPEC.md and propose the next high-value milestone (or empty if done)."""
     spec = (forge_dir(root) / "SPEC.md").read_text(encoding="utf-8")
     contract = (forge_dir(root) / "CONTRACT.md").read_text(encoding="utf-8")
@@ -912,7 +928,9 @@ def expand_next_milestone(root: pathlib.Path, api_url: str, model: str, mileston
         "Output ONLY a JSON object:\n"
         '  {"complete": true/false, "rationale": "...", "tasks": [ ... 2 to 5 atomic tasks ... ]}\n'
         "If the app already fulfills 100% of SPEC.md with strong E2E tests and polish, set complete=true and tasks=[].\n"
-        f'Use task IDs "M{milestone_num}-T1", "M{milestone_num}-T2", etc.'
+        f'Use task IDs "M{milestone_num}-T1", "M{milestone_num}-T2", etc. Each task has '
+        '"id", "title", "description", "depends_on", "files_owned", "verify_cmd".\n'
+        f"Stack rules ({(stack or {}).get('id', 'generic')}): {(stack or STACKS['generic'])['rules']}\nTests: {TEST_RULE}"
     )
     user_prompt = (
         f"## SPEC.md\n{spec[:5000]}\n\n"
@@ -922,19 +940,35 @@ def expand_next_milestone(root: pathlib.Path, api_url: str, model: str, mileston
         "Return ONLY the JSON object."
     )
     print(f"[forge:milestone] Auditing repo for Milestone {milestone_num} ({model})...", flush=True)
-    msg, _, _, dt = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}], max_tokens=4096)
-    res = extract_json_block(msg.get("content") or "")
+    sid = (stack or {}).get("id", "generic")
+    res, dt, issues = {}, 0.0, []
+    for try_n in range(1, 4):
+        prompt = user_prompt + ("\n\nYour previous answer had these problems, fix them all:\n- " + "\n- ".join(issues) if issues else "")
+        msg, _, _, dt = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": prompt}], max_tokens=4096)
+        try:
+            res = _parse_json_obj(msg.get("content") or "")
+        except ValueError:
+            issues = ["Return one JSON object with keys complete, rationale, tasks."]
+            continue
+        issues = validate_plan_tasks([{"id": r.get("id", "?"), "verify_cmd": r.get("verify_cmd", "")} for r in res.get("tasks") or []], sid)
+        if not issues:
+            break
     if res.get("complete") or not res.get("tasks"):
+        log_event(root, "milestone_complete", {"milestone": milestone_num, "rationale": str(res.get("rationale", ""))[:300]})
         append_progress(root, f"Milestone {milestone_num} audit declared project COMPLETE: {res.get('rationale','')}")
         return []
 
     new_tasks = []
-    for raw in res["tasks"][:5]:
+    prev = None
+    for i, raw in enumerate(res["tasks"][:5], start=1):
+        tid = f"M{milestone_num}-T{i}"
+        deps = [d for d in (raw.get("depends_on") or []) if str(d).startswith(f"M{milestone_num}-")] or ([prev] if prev else [])
+        prev = tid
         new_tasks.append({
-            "id": raw["id"],
+            "id": tid,
             "title": raw["title"],
             "description": raw["description"],
-            "depends_on": raw.get("depends_on") or [],
+            "depends_on": deps,
             "files_owned": raw.get("files_owned") or [],
             "verify_cmd": raw.get("verify_cmd") or "true",
             "depth": 0,
@@ -992,14 +1026,15 @@ def acquire_lock(root: pathlib.Path):
         fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         f.close()
-        raise SystemExit(f"[forge] Another local-forge instance is already running on {root}. Exiting.")
+        print(f"[forge] Another local-forge instance is already running on {root}. Exiting.", flush=True)
+        raise SystemExit(EXIT_LOCKED)
     f.write(f"{os.getpid()}\n")
     f.flush()
     return f
 
 
 def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_model: str, max_hours: float, max_depth: int, continuous: bool, unblock: bool = False, stack_override: str | None = None,
-             architect_api_url: str | None = None, max_fix_rounds: int = 2):
+             architect_api_url: str | None = None, max_fix_rounds: int = 2, max_milestones: int = 8):
     ensure_git(root)
     stack = resolve_stack(root, override=stack_override)
     arch_url = architect_api_url or api_url
@@ -1031,6 +1066,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
 
         deadline = time.time() + max_hours * 3600.0
         t_start = time.time()
+        exit_code = EXIT_BUDGET  # stays when the loop ends because the time budget ran out
 
         while time.time() < deadline:
             state = load_tasks(root)
@@ -1041,17 +1077,11 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 pending_left = [t for t in tasks if t["status"] == "pending"]
                 if pending_left:
                     print(f"[forge] {len(pending_left)} tasks blocked by failed dependencies. Stopping.", flush=True)
+                    exit_code = EXIT_BLOCKED
                     break
-                if continuous and time.time() + 180 < deadline:
-                    next_m = state.get("milestone", 1) + 1
-                    more = expand_next_milestone(root, arch_url, architect_model, next_m)
-                    if more:
-                        state["milestone"] = next_m
-                        state["tasks"].extend(more)
-                        save_tasks(root, state)
-                        continue
                 if any(t["status"] == "blocked" for t in tasks):
                     print("[forge] DAG finished with blocked tasks. Skipping acceptance.", flush=True)
+                    exit_code = EXIT_BLOCKED
                     break
                 acc_ok, acc_out = run_gate(root, stack, include_smoke=True)
                 fix_round = state.get("fix_round", 0)
@@ -1060,18 +1090,36 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                                 + ("" if acc_ok else f": {acc_out[:300]}"))
                 print(f"[forge] Acceptance ({stack['id']}, round {fix_round}): {'PASS' if acc_ok else 'FAIL'}", flush=True)
                 if acc_ok:
+                    # Accepted. In continuous mode the audit plans the next milestone on top of a green project.
+                    if continuous and time.time() + 600 < deadline and state.get("milestone", 1) < max_milestones:
+                        next_m = state.get("milestone", 1) + 1
+                        try:
+                            more = expand_next_milestone(root, arch_url, architect_model, next_m, stack)
+                        except Exception as e:
+                            print(f"[forge] milestone planning failed: {e}", flush=True)
+                            more = []
+                        if more:
+                            state["milestone"] = next_m
+                            state["fix_round"] = 0
+                            state["tasks"].extend(more)
+                            save_tasks(root, state)
+                            continue
                     print("[forge] All DAG tasks completed and accepted!", flush=True)
+                    exit_code = EXIT_DONE
                     break
                 print(acc_out, flush=True)
                 if fix_round >= max_fix_rounds or time.time() + 300 > deadline:
                     print("[forge] Acceptance failed and no fix rounds are left.", flush=True)
+                    exit_code = EXIT_ACCEPT_FAIL
                     break
                 try:
                     fixes = plan_fix_tasks(root, arch_url, architect_model, stack, acc_out, fix_round + 1)
                 except Exception as e:
                     print(f"[forge] fix planning failed: {e}", flush=True)
+                    exit_code = EXIT_ACCEPT_FAIL
                     break
                 if not fixes:
+                    exit_code = EXIT_ACCEPT_FAIL
                     break
                 state["fix_round"] = fix_round + 1
                 state["tasks"].extend(fixes)
@@ -1172,8 +1220,10 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 append_progress(root, f"BLOCKED `{task['id']}` at depth {task['depth']}.")
 
         elapsed_m = round((time.time() - t_start) / 60.0, 2)
-        print(f"\n[forge] Run finished in {elapsed_m} min.", flush=True)
+        print(f"\n[forge] Run finished in {elapsed_m} min. exit={exit_code}", flush=True)
+        log_event(root, "run_finished", {"exit": exit_code, "minutes": elapsed_m})
         print_status(root)
+        return exit_code
     finally:
         try:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
@@ -1221,10 +1271,17 @@ def main():
                        help="OpenAI-compatible endpoint for Architect roles (plan repair, split, rewrite, fixes). Default: --api-url")
     p_run.add_argument("--max-fix-rounds", type=int, default=2, help="Acceptance fix rounds before giving up (default: 2)")
 
+    p_run.add_argument("--max-milestones", type=int, default=8, help="Continuous mode: stop after this many milestones (default: 8)")
+
     p_st = sub.add_parser("status", help="Show DAG status and progress")
     p_st.add_argument("--dir", default=".")
 
+    import forge_auto  # noqa: E402  (same folder; adds start, ps, stop, supervise, doctor)
+    forge_auto.add_commands(sub)
+
     args = ap.parse_args()
+    if getattr(args, "auto_handler", None):
+        sys.exit(args.auto_handler(args) or 0)
     root = pathlib.Path(args.dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
 
@@ -1236,8 +1293,9 @@ def main():
         if args.prevent_sleep and shutil.which("caffeinate") and not os.environ.get("FORGE_CAFFEINATED"):
             env = {**os.environ, "FORGE_CAFFEINATED": "1"}
             os.execvpe("caffeinate", ["caffeinate", "-i", sys.executable, *sys.argv], env)
-        run_loop(root, args.api_url, args.architect_model, args.worker_model, args.hours, args.max_depth, args.continuous, unblock=args.unblock, stack_override=args.stack,
-                 architect_api_url=args.architect_api_url, max_fix_rounds=args.max_fix_rounds)
+        code = run_loop(root, args.api_url, args.architect_model, args.worker_model, args.hours, args.max_depth, args.continuous, unblock=args.unblock, stack_override=args.stack,
+                 architect_api_url=args.architect_api_url, max_fix_rounds=args.max_fix_rounds, max_milestones=args.max_milestones)
+        sys.exit(code)
     elif args.cmd == "status":
         print_status(root)
 

@@ -131,6 +131,85 @@ check("acceptance failed first, then passed", evs.count("acceptance") == 2)
 check("one fix round planned", final.get("fix_round") == 1 and any(t["id"] == "F1-T1" and t["status"] == "done" for t in final["tasks"]))
 check("architect called once, worker once", calls == {"arch": 1, "worker": 1})
 
+# ---- one-prompt front door: intake, supervisor decisions, supervisor end to end, MCP
+import sys as _sys, os as _os
+_os.environ["FORGE_HOME"] = tempfile.mkdtemp()
+_sys.modules["local_forge"] = lf
+_sys.path.insert(0, str(HERE))
+import forge_auto as fa
+check("hours: '24 horas'", fa.prompt_hours("hacelo en go, 24 horas") == 24)
+check("hours: range takes max", fa.prompt_hours("una iteracion de 15-30 horas") == 30)
+check("hours: none", fa.prompt_hours("en go") is None)
+KR = pathlib.Path(tempfile.mkdtemp())
+(KR / "pretty").mkdir(); (KR / "pretty" / "IDEA.md").write_text("# Mitame — Track Your Looks\n\nBackend: Node.js or Python\n")
+lf.call_llm = lambda *a, **k: ({"content": "not json at all"}, "stop", {}, 0.0)   # model fails: rules must still work
+cfg = fa.intake("reimplementá mitame desde cero en go", KR)
+check("intake: go from prompt", cfg["stack"] == "go")
+check("intake: reuses the mitame idea", cfg["reuse_idea_from"] == "pretty" and "Track Your Looks" in cfg["idea_md"])
+check("intake: stack written into idea", "- Stack: go" in cfg["idea_md"])
+check("intake: default budget and continuous", cfg["hours"] == 24 and cfg["continuous"] is True)
+lf.call_llm = lambda *a, **k: ({"content": '{"project_name":"todo-api","stack":"rust","hours":3,"continuous":false,"idea_md":"# Todo"}'}, "stop", {}, 0.0)
+cfg2 = fa.intake("una api de tareas", KR)
+check("intake: model fields used when prompt is silent", cfg2["stack"] == "rust" and cfg2["hours"] == 3 and cfg2["project_name"] == "todo-api")
+cfg3 = fa.intake("una api de tareas en python, 10h", KR)
+check("intake: prompt beats model", cfg3["stack"] == "python" and cfg3["hours"] == 10)
+C0 = {"restarts": 0, "unblocks": 0, "accept_retries": 0}
+check("decide: done", fa.decide(0, C0)[0] == "finish")
+check("decide: blocked retries", fa.decide(2, C0)[0] == "restart_unblock" and fa.decide(2, {**C0, "unblocks": 2})[0] == "finish")
+check("decide: acceptance gets one more set", fa.decide(3, C0)[0] == "restart_reset_fix" and fa.decide(3, {**C0, "accept_retries": 1})[0] == "finish")
+check("decide: crash restarts then gives up", fa.decide(1, C0)[0] == "restart" and fa.decide(-9, {**C0, "restarts": 8})[0] == "finish")
+check("decide: lock waits", fa.decide(5, C0)[0] == "wait")
+
+# supervisor end to end on a finished, green python project: one run, exit 0, state finished
+S = pathlib.Path(tempfile.mkdtemp())
+subprocess.run("git init -q && git commit -q --allow-empty -m init", shell=True, cwd=S)
+(S / "requirements.txt").write_text(""); (S / "tests").mkdir()
+(S / "tests" / "test_ok.py").write_text("def test_ok():\n    assert True\n")
+lf.save_stack(S, "python")
+lf.save_tasks(S, {"milestone": 1, "tasks": [{"id": "T1", "title": "x", "description": "", "depends_on": [], "files_owned": [],
+               "verify_cmd": "python3 -m pytest -q", "depth": 0, "status": "done", "attempts": 1, "max_attempts": 3}]})
+r = subprocess.run([_sys.executable, str(HERE / "local_forge.py"), "supervise", "--dir", str(S), "--hours", "0.2"],
+                   capture_output=True, text=True, timeout=300)
+sup = _json.loads((S / ".forge" / "supervisor.json").read_text())
+check("supervisor: finished after an accepted run", r.returncode == 0 and sup["state"] == "finished" and sup["last_decision"] == "finish: accepted")
+
+# supervisor self-heal: the first run crashes on a broken tasks.json, the file gets fixed during the backoff,
+# the supervisor restarts the run and finishes. This is the crash -> restart path with a real child process.
+X = pathlib.Path(tempfile.mkdtemp())
+subprocess.run("git init -q && git commit -q --allow-empty -m init", shell=True, cwd=X)
+(X / "requirements.txt").write_text(""); (X / "tests").mkdir()
+(X / "tests" / "test_ok.py").write_text("def test_ok():\n    assert True\n")
+lf.save_stack(X, "python")
+good = {"milestone": 1, "tasks": [{"id": "T1", "title": "x", "description": "", "depends_on": [], "files_owned": [],
+        "verify_cmd": "python3 -m pytest -q", "depth": 0, "status": "done", "attempts": 1, "max_attempts": 3}]}
+broken = {"milestone": 1, "tasks": [{"id": "T1", "title": "x"}]}   # no status: the run crashes with KeyError
+lf.save_tasks(X, broken)
+sp = subprocess.Popen([_sys.executable, str(HERE / "local_forge.py"), "supervise", "--dir", str(X), "--hours", "0.2"],
+                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env={**_os.environ, "FORGE_BACKOFF_BASE": "6"})
+import time as _t
+t_end = _t.time() + 120
+while _t.time() < t_end:
+    st = _json.loads((X / ".forge" / "supervisor.json").read_text()) if (X / ".forge" / "supervisor.json").exists() else {}
+    if st.get("restarts") == 1:
+        lf.save_tasks(X, good)
+        break
+    _t.sleep(0.5)
+sp.wait(timeout=180)
+st = _json.loads((X / ".forge" / "supervisor.json").read_text())
+check("supervisor: restarts after a crash and finishes", st["state"] == "finished" and st["restarts"] == 1 and st["last_decision"] == "finish: accepted")
+
+# MCP handshake and a status call
+mcp = subprocess.Popen([_sys.executable, str(HERE / "forge_mcp.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "forge_status", "arguments": {}}}]
+out, _ = mcp.communicate("\n".join(_json.dumps(x) for x in reqs) + "\n", timeout=120)
+resp = [_json.loads(l) for l in out.splitlines() if l.strip()]
+check("mcp: initialize", resp[0]["result"]["serverInfo"]["name"] == "local-forge")
+check("mcp: four tools", {t["name"] for t in resp[1]["result"]["tools"]} == {"forge_start", "forge_status", "forge_stop", "forge_resume"})
+check("mcp: status call returns JSON", resp[2]["result"]["isError"] is False and resp[2]["result"]["content"][0]["text"].lstrip().startswith("["))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

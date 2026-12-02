@@ -246,6 +246,7 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font:11px/1.55 "SF Mono"
   <div class="brand">FORGE<span>TELEMETRÍA</span></div>
   <span class="live" id="live"><i></i><span id="livetxt">conectando</span></span>
   <span class="grow"></span>
+  <span class="badge" id="bSup" hidden>supervisor <b>–</b></span>
   <span class="badge" id="bStack">stack <b>–</b></span>
   <span class="badge" id="bAcc">aceptación <b>pendiente</b></span>
   <span class="mono mut" id="proj" style="font-size:11px;letter-spacing:.1em"></span>
@@ -480,6 +481,14 @@ function renderDetail(s){
 function renderBadges(s,m){
   const ps=s.pipeline||{}, acc=(m.pipeline&&m.pipeline.acceptance)||[];
   $('bStack').innerHTML=`stack <b>${esc(ps.stack||'–')}</b>`;
+  const sv=ps.supervisor||{}, bs=$('bSup');
+  bs.hidden=!sv.state;
+  if(sv.state){
+    const left= sv.deadline_ts? Math.max(0,sv.deadline_ts-Date.now()/1000) : null;
+    bs.className='badge'+(sv.state==='running'?' ok':(sv.state==='failed'?' bad':''));
+    bs.innerHTML=`supervisor <b>${esc(sv.phase||sv.state)}</b>${sv.restarts?` · ${sv.restarts} reinicios`:''}${left!=null&&sv.state==='running'?` · quedan ${fmtDur(left)}`:''}`;
+    bs.title=sv.last_decision||'';
+  }
   const last=acc.at(-1), b=$('bAcc');
   b.className='badge'+(last?(last.ok?' ok':' bad'):'');
   b.innerHTML= last? `aceptación <b>${last.ok?'pasa':'falla'}</b> · ronda ${last.round}` : 'aceptación <b>pendiente</b>';
