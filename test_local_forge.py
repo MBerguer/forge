@@ -311,6 +311,8 @@ except RuntimeError:
 st2 = lf.load_tasks(PL)["tasks"]
 check("proactive split before any attempt", calls2["split"] == 1 and st2[0]["status"] == "split" and st2[0]["attempts"] == 0 and len(st2) == 3)
 
+check("run_cmd: harness env stripped", lf.sanitize_cmd("PORT=8080 DB_PATH=:memory: go run ./cmd/server") == "go run ./cmd/server"
+      and lf.sanitize_cmd("export PORT=3000; node src/server.js") == "node src/server.js")
 # bench scoring reads a finished project
 bm = fa.bench_metrics(PL, 12.3)
 check("bench metrics: counts splits and spec rounds", bm["splits"] == 1 and bm["spec_rounds"] == 2 and bm["minutes"] == 12.3 and bm["accepted"] is False)

@@ -49,8 +49,10 @@ def _gate():
         return {}
 
 
-RUN_CMD = os.environ.get("FORGE_RUN_CMD") or _gate().get("run_cmd", "")
-CLI_CMD = os.environ.get("FORGE_CLI_CMD") or _gate().get("cli_cmd", "")
+import re as _re
+_OWN = _re.compile(r"(?:\bexport\s+)?\b(PORT|DATA_DIR|DB_PATH)=(?:'[^']*'|\"[^\"]*\"|\S+)\s*;?\s*")  # the harness owns these
+RUN_CMD = _OWN.sub("", os.environ.get("FORGE_RUN_CMD") or _gate().get("run_cmd", "")).strip()
+CLI_CMD = _OWN.sub("", os.environ.get("FORGE_CLI_CMD") or _gate().get("cli_cmd", "")).strip()
 
 
 def _free_port():

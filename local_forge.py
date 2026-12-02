@@ -267,8 +267,19 @@ def load_gate(root: pathlib.Path) -> dict:
         return {}
 
 
+HARNESS_ENV = re.compile(r"(?:\bexport\s+)?\b(PORT|DATA_DIR|DB_PATH)=(?:'[^']*'|\"[^\"]*\"|\S+)\s*;?\s*")
+
+
+def sanitize_cmd(cmd: str) -> str:
+    """The harness owns PORT, DATA_DIR and DB_PATH. A run_cmd that pins them would point tests at the wrong app."""
+    return HARNESS_ENV.sub("", cmd or "").strip()
+
+
 def save_gate_fields(root: pathlib.Path, **fields):
     """gate.json holds the Architect's smoke_cmd, run_cmd and cli_cmd. Empty values never erase a saved one."""
+    for k in ("run_cmd", "cli_cmd"):
+        if fields.get(k):
+            fields[k] = sanitize_cmd(fields[k])
     data = load_gate(root)
     data.update({k: str(v).strip() for k, v in fields.items() if v and str(v).strip()})
     gate_file(root).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
@@ -733,7 +744,7 @@ def run_plan(root: pathlib.Path, api_url: str, model: str, idea_text: str, stack
         '  "contract_md": string (exact shared API routes, JSON payloads, status enums, exported functions, file paths),\n'
         '  "smoke_cmd": string (optional). One shell command that starts the product the way a user would, calls one real entry point, '
         'prints the result, and exits. Use "" when the project has no runnable entry point yet.\n'
-        '  "run_cmd": string. Shell command that starts the server in the foreground on $PORT (e.g. "go run ./cmd/server"). "" for a CLI.\n'
+        '  "run_cmd": string. Shell command that starts the server in the foreground (e.g. "go run ./cmd/server"). It must not set PORT, DATA_DIR or DB_PATH: the caller sets them. "" for a CLI.\n'
         '  "cli_cmd": string. Shell command that runs the CLI, arguments are appended. "" for a server.\n'
         '  "tasks": array of 4 to 10 ATOMIC, sequentially ordered tasks. Each task MUST have:\n'
         '    - "id": "T1", "T2", ...\n'
@@ -773,6 +784,7 @@ def run_plan(root: pathlib.Path, api_url: str, model: str, idea_text: str, stack
             cand = None
         if not isinstance(cand, dict) or not cand.get("tasks") or not cand.get("spec_md") or not cand.get("contract_md"):
             issues = ["Return ONE JSON object with spec_md, contract_md, run_cmd, cli_cmd, smoke_cmd and a non-empty tasks array."]
+            append_progress(root, f"Plan try {plan_try} was not a usable JSON plan.")
             continue
         plan = cand
         tasks = [{
