@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.2] - 2026-12-02
+
+### Fixed
+- After a resume, new fix and integration tasks could reuse an ID that already existed (two `F1-T1`). New tasks now get a free ID, and their dependencies follow the rename.
+
 ## [0.5.1] - 2026-12-02
 
 ### Fixed

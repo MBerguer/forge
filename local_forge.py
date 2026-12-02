@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.1"
+__version__ = "0.5.2"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -1459,6 +1459,22 @@ def expand_next_milestone(root: pathlib.Path, api_url: str, model: str, mileston
     return new_tasks
 
 
+def unique_ids(new: list[dict], tasks: list[dict]) -> list[dict]:
+    """New tasks keep their IDs unless one is taken (a resume restarts the round counters). Then they get a
+    suffix, and their own depends_on follows the rename."""
+    taken, ren = {t["id"] for t in tasks}, {}
+    for t in new:
+        tid, k = t["id"], 1
+        while tid in taken:
+            k += 1
+            tid = f"{t['id']}r{k}"
+        ren[t["id"]], t["id"] = tid, tid
+        taken.add(tid)
+    for t in new:
+        t["depends_on"] = [ren.get(d, d) for d in t.get("depends_on", [])]
+    return new
+
+
 def plan_fix_tasks(root: pathlib.Path, api_url: str, model: str, stack: dict, acceptance_out: str, round_num: int) -> list[dict]:
     """Acceptance failed: the Architect turns the failure into 1 to 3 small fix tasks with real tests."""
     contract = (forge_dir(root) / "CONTRACT.md").read_text(encoding="utf-8")
@@ -1722,7 +1738,7 @@ def integration_check(root: pathlib.Path, api_url: str, model: str, stack: dict,
         if new:
             # Run them next: everything still pending is built on top of a working entry point.
             at = next((i for i, t in enumerate(tasks) if t["status"] == "pending"), len(tasks))
-            tasks[at:at] = new
+            tasks[at:at] = unique_ids(new, tasks)
             log_event(root, "integration_tasks", {"n": n, "ids": [t["id"] for t in new]})
     return cause
 
@@ -1860,7 +1876,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                     exit_code = EXIT_ACCEPT_FAIL
                     break
                 state["fix_round"] = fix_round + 1
-                state["tasks"].extend(fixes)
+                state["tasks"].extend(unique_ids(fixes, state["tasks"]))
                 save_tasks(root, state)
                 continue
 

@@ -515,6 +515,10 @@ check("gate: a wired command that breaks fails the gate", not lf.run_gate(WR, cl
 lf.save_gate_fields(WR, wired="add")
 check("gate: wired commands still known pass", lf.run_gate(WR, clean_stack)[0])
 
+_u = lf.unique_ids([{"id": "F1-T1", "depends_on": []}, {"id": "F1-T2", "depends_on": ["F1-T1"]}],
+                   [{"id": "F1-T1"}, {"id": "F1-T1r2"}])
+check("unique_ids: renames taken IDs and their deps", [x["id"] for x in _u] == ["F1-T1r3", "F1-T2"] and _u[1]["depends_on"] == ["F1-T1r3"])
+
 # MCP handshake and a status call
 mcp = subprocess.Popen([_sys.executable, str(HERE / "forge_mcp.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}},
