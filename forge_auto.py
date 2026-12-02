@@ -697,6 +697,9 @@ def cmd_bench(args) -> int:
 
 
 def add_commands(sub):
+    import forge_setup
+    forge_setup.add_parser(sub)
+
     p = sub.add_parser("start", help="One prompt: intake, doctor, project folder, dashboard and supervisor")
     p.add_argument("prompt", nargs="*")
     p.add_argument("--prompt-file", help="Read the prompt from a file, or '-' for stdin (safe for long, multi-line ideas)")

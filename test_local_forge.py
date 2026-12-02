@@ -337,6 +337,31 @@ check("run_cmd: harness env stripped", lf.sanitize_cmd("PORT=8080 DB_PATH=:memor
 bm = fa.bench_metrics(PL, 12.3)
 check("bench metrics: counts splits and spec rounds", bm["splits"] == 1 and bm["spec_rounds"] == 2 and bm["minutes"] == 12.3 and bm["accepted"] is False)
 
+# setup wires the CLI, slash commands and MCP into a fake home, idempotent, and undoes itself
+import forge_setup as fs
+FH = pathlib.Path(tempfile.mkdtemp())
+(FH / ".config" / "opencode").mkdir(parents=True)
+(FH / ".config" / "opencode" / "opencode.json").write_text('{"model": "x", "mcp": {"other": {"type": "local"}}}')
+(FH / ".codex").mkdir()
+(FH / ".codex" / "config.toml").write_text('model = "y"\n\n[mcp_servers.other]\ncommand = "z"\n')
+rows = fs.setup(FH, use_cli=False)
+oc = _json.loads((FH / ".config" / "opencode" / "opencode.json").read_text())
+cx = (FH / ".codex" / "config.toml").read_text()
+check("setup: CLI link, OpenCode and Codex commands", (FH / ".local" / "bin" / "local-forge").resolve() == fs.LF_PATH
+      and (FH / ".config" / "opencode" / "commands" / "forge.md").exists() and (FH / ".codex" / "prompts" / "forge-status.md").exists())
+check("setup: MCP added, other servers kept", oc["mcp"]["local-forge"]["command"][1] == str(fs.MCP_PATH) and "other" in oc["mcp"]
+      and "[mcp_servers.local-forge]" in cx and "[mcp_servers.other]" in cx and oc["model"] == "x")
+check("setup: Claude skipped when absent", any(r["what"] == "Claude Code" and r["status"] == "skip" for r in rows))
+rows2 = fs.setup(FH, use_cli=False)
+check("setup: second run changes nothing", not [r for r in rows2 if r["status"] == "added"]
+      and (FH / ".codex" / "config.toml").read_text().count("[mcp_servers.local-forge]") == 1)
+fs.setup(FH, remove=True, use_cli=False)
+oc = _json.loads((FH / ".config" / "opencode" / "opencode.json").read_text())
+cx = (FH / ".codex" / "config.toml").read_text()
+check("setup --remove: undone, others kept", "local-forge" not in oc["mcp"] and "other" in oc["mcp"] and "local-forge" not in cx
+      and "[mcp_servers.other]" in cx and not (FH / ".local" / "bin" / "local-forge").exists()
+      and not (FH / ".config" / "opencode" / "commands" / "forge.md").exists())
+
 # MCP handshake and a status call
 mcp = subprocess.Popen([_sys.executable, str(HERE / "forge_mcp.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}},
