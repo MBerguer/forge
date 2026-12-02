@@ -125,7 +125,7 @@ flowchart TD
 | --- | --- | --- |
 | Go | `go.mod`, "in Go", "golang" | `go vet ./...`, `go test ./...` |
 | Rust | `Cargo.toml`, "in Rust" | `cargo check`, `cargo test` |
-| Python | `pyproject.toml`, `requirements.txt`, `setup.py`, "in Python" | `compileall`, `pytest` |
+| Python | `pyproject.toml`, `requirements.txt`, `setup.py`, "in Python" | `compileall`, then `pytest` or `unittest` |
 | Node | `package.json`, "in Node" | `node --test` |
 | TypeScript | `tsconfig.json`, "TypeScript" | `tsc --noEmit`, `tsx --test` |
 | Java | `pom.xml`, "in Java" | `mvn compile`, `mvn test` |

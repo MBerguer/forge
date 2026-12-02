@@ -166,10 +166,10 @@ check("decide: lock waits", fa.decide(5, C0)[0] == "wait")
 S = pathlib.Path(tempfile.mkdtemp())
 subprocess.run("git init -q && git commit -q --allow-empty -m init", shell=True, cwd=S)
 (S / "requirements.txt").write_text(""); (S / "tests").mkdir()
-(S / "tests" / "test_ok.py").write_text("def test_ok():\n    assert True\n")
+(S / "tests" / "test_ok.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n")
 lf.save_stack(S, "python")
 lf.save_tasks(S, {"milestone": 1, "tasks": [{"id": "T1", "title": "x", "description": "", "depends_on": [], "files_owned": [],
-               "verify_cmd": "python3 -m pytest -q", "depth": 0, "status": "done", "attempts": 1, "max_attempts": 3}]})
+               "verify_cmd": "python3 -m unittest discover -s tests", "depth": 0, "status": "done", "attempts": 1, "max_attempts": 3}]})
 r = subprocess.run([_sys.executable, str(HERE / "local_forge.py"), "supervise", "--dir", str(S), "--hours", "0.2"],
                    capture_output=True, text=True, timeout=300)
 sup = _json.loads((S / ".forge" / "supervisor.json").read_text())
@@ -180,10 +180,10 @@ check("supervisor: finished after an accepted run", r.returncode == 0 and sup["s
 X = pathlib.Path(tempfile.mkdtemp())
 subprocess.run("git init -q && git commit -q --allow-empty -m init", shell=True, cwd=X)
 (X / "requirements.txt").write_text(""); (X / "tests").mkdir()
-(X / "tests" / "test_ok.py").write_text("def test_ok():\n    assert True\n")
+(X / "tests" / "test_ok.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n")
 lf.save_stack(X, "python")
 good = {"milestone": 1, "tasks": [{"id": "T1", "title": "x", "description": "", "depends_on": [], "files_owned": [],
-        "verify_cmd": "python3 -m pytest -q", "depth": 0, "status": "done", "attempts": 1, "max_attempts": 3}]}
+        "verify_cmd": "python3 -m unittest discover -s tests", "depth": 0, "status": "done", "attempts": 1, "max_attempts": 3}]}
 broken = {"milestone": 1, "tasks": [{"id": "T1", "title": "x"}]}   # no status: the run crashes with KeyError
 lf.save_tasks(X, broken)
 sp = subprocess.Popen([_sys.executable, str(HERE / "local_forge.py"), "supervise", "--dir", str(X), "--hours", "0.2"],

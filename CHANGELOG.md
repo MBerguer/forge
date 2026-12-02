@@ -11,6 +11,7 @@ All notable changes to forge. The format follows [Keep a Changelog](https://keep
 - Contributor docs, issue and PR templates.
 
 ### Fixed
+- The Python gate calls `python3` and falls back to `unittest` when pytest is not installed. Before, it failed on every machine without pytest or without a `python` binary. Found by CI.
 - The acceptance harness returns redirects as is and exposes response headers.
 - Tests that never ran (the app did not start) count as failed in the acceptance score.
 - QA tests that call an unknown harness method, start processes or set `PORT` are rejected and rewritten.

@@ -108,6 +108,17 @@ def _python_tests(root: pathlib.Path) -> bool:
     return (root / "tests").is_dir() or any(root.glob("test_*.py")) or any(root.glob("tests/test_*.py"))
 
 
+# pytest when it is installed (exit 5 = no tests), else unittest from the standard library (exit 5 = no tests on 3.12+).
+# Both skip acceptance/, which only the acceptance runner executes.
+PY_GATE = (
+    'if python3 -c "import pytest" 2>/dev/null; then python3 -m pytest -q --ignore=acceptance; r=$?; [ $r -eq 0 ] || [ $r -eq 5 ]; '
+    'else ok=0; '
+    'if [ -d tests ]; then PYTHONPATH=".${PYTHONPATH:+:$PYTHONPATH}" python3 -m unittest discover -s tests -t tests; r=$?; [ $r -eq 0 ] || [ $r -eq 5 ] || ok=1; fi; '
+    'if ls test_*.py >/dev/null 2>&1; then python3 -m unittest discover -s . -p "test_*.py" -t .; r=$?; [ $r -eq 0 ] || [ $r -eq 5 ] || ok=1; fi; '
+    '[ $ok -eq 0 ]; fi'
+)
+
+
 # Each stack: how to detect it, what the Architect must know about it, and the project gate.
 # The gate discovers every test file with the toolchain itself and runs them one file at a time. It never calls a
 # project script (npm test, make test): the worker writes those scripts, and a stale one hides the real suite.
@@ -157,15 +168,16 @@ STACKS = {
     "python": {
         "markers": ["pyproject.toml", "requirements.txt", "setup.py"],
         "keywords": r"\bpython\b",
-        "rules": "Python 3.11+. Verify with `python -m compileall -q <file>` and `python -m pytest -q <test file>`. "
+        "rules": "Python 3.10+. Write tests with unittest from the standard library, so they run with or without pytest. "
+                 "Verify with `python3 -m compileall -q <file>` and `python3 -m unittest <test file>`. Always call python3, never python. "
                  "Modules have no import-time side effects. Start servers only under if __name__ == '__main__'.",
-        "verify_example": "python -m compileall -q src/store.py && python -m pytest -q tests/test_store.py",
+        "verify_example": "python3 -m compileall -q src/store.py && python3 -m unittest tests/test_store.py",
         "gate": [
-            ("python -m compileall -q .", _has("pyproject.toml", "requirements.txt", "setup.py")),
-            ("python -m pytest -q --ignore=acceptance; r=$?; [ $r -eq 0 ] || [ $r -eq 5 ]", _python_tests),  # pytest exit 5 = no tests collected
+            ("python3 -m compileall -q -x '(^|/)(\\.|acceptance/)' .", _has("pyproject.toml", "requirements.txt", "setup.py")),
+            (PY_GATE, _python_tests),
         ],
         "test_runner": r"pytest|-m unittest",
-        "toolchain": "python3 --version && python3 -m pytest --version",
+        "toolchain": "python3 --version",
     },
     "java": {
         "markers": ["pom.xml"],
