@@ -63,6 +63,14 @@ def _free_port():
     return port
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None  # a 3xx comes back to the test as is, so tests can check status and Location
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 class App:
     def __init__(self):
         self.port = _free_port()
@@ -70,6 +78,7 @@ class App:
         self.base = f"http://127.0.0.1:{self.port}"
         self.proc = None
         self.log = pathlib.Path(self.tmp) / "app.log"
+        self.headers = {}  # headers of the last response, lower-case keys
 
     def start(self, timeout=180):
         if not RUN_CMD:
@@ -114,10 +123,12 @@ class App:
             hdrs.setdefault("Content-Type", "application/json")
         req = urllib.request.Request(self.base + path, data=data, headers=hdrs, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with _OPENER.open(req, timeout=timeout) as r:
+                self.headers = {k.lower(): v for k, v in r.headers.items()}
                 return r.status, self._parse(r.read(), r.headers.get("Content-Type", ""))
         except urllib.error.HTTPError as e:
-            return e.code, self._parse(e.read(), e.headers.get("Content-Type", ""))
+            self.headers = {k.lower(): v for k, v in (e.headers or {}).items()}
+            return e.code, self._parse(e.read(), (e.headers or {}).get("Content-Type", ""))
 
     @staticmethod
     def _parse(content, ctype):
@@ -227,6 +238,9 @@ def run_acceptance(root: pathlib.Path, timeout: int = 1200) -> dict:
             pass
         out = (p.communicate()[0] or "") + f"\nTIMEOUT: acceptance exceeded {timeout}s"
     r = parse_unittest(out or "")
+    declared = sum(len(re.findall(r"^\s*def test_", f.read_text(encoding="utf-8", errors="ignore"), re.M)) for f in files)
+    if declared > r["total"]:  # tests that never ran (app did not start, import error) count as failed
+        r["total"] = declared
     ok = p.returncode == 0 and r["total"] > 0 and r["passed"] == r["total"]
     return {"ok": ok, "present": True, "passed": r["passed"], "total": r["total"],
             "import_error": r["import_error"], "out": (out or "")[-3000:]}

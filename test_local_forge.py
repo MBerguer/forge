@@ -265,6 +265,26 @@ check("harness: a failure and a skip both count as not passed", not ar["ok"] and
 (AP / ".forge" / "gate.json").write_text(_json.dumps({"run_cmd": "python3 -c 'import sys; sys.exit(3)'"}))
 ar = fq.run_acceptance(AP)
 check("harness: app that cannot start fails every test", not ar["ok"] and ar["passed"] == 0)
+check("QA check: unknown harness method rejected", "run_cmd" in (lf._check_test_file("acceptance/test_r.py",
+      "from _forge_harness import AppTest\nclass R(AppTest):\n    def test_a(self):\n        self.app.run_cmd('x')\n") or ""))
+(AP / ".forge" / "gate.json").write_text(_json.dumps({"run_cmd": "python3 redir.py"}))
+(AP / "redir.py").write_text(
+    "import os, http.server\n"
+    "class H(http.server.BaseHTTPRequestHandler):\n"
+    "    def log_message(self, *a): pass\n"
+    "    def do_GET(self):\n"
+    "        self.send_response(302); self.send_header('Location', 'https://example.invalid/x'); self.end_headers()\n"
+    "http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), H).serve_forever()\n")
+for f in (AP / "acceptance").glob("test_*.py"):
+    f.unlink()
+(AP / "acceptance" / "test_redir.py").write_text(
+    "from _forge_harness import AppTest\nclass R(AppTest):\n    def test_302(self):\n        s, b = self.app.get('/abc')\n"
+    "        self.assertEqual(s, 302)\n        self.assertEqual(self.app.headers['location'], 'https://example.invalid/x')\n")
+fq.install_harness(AP)
+check("harness: redirects not followed, headers exposed", fq.run_acceptance(AP)["ok"])
+(AP / ".forge" / "gate.json").write_text(_json.dumps({"run_cmd": "python3 -c 'import sys; sys.exit(3)'"}))
+ar = fq.run_acceptance(AP)
+check("harness: tests that never ran still count in the total", ar["total"] == 1 and ar["passed"] == 0)
 check("lessons: add, dedupe, load", fq.add_lesson("go", "Always close http response bodies with defer.")
       and not fq.add_lesson("go", "always close HTTP response bodies, with defer") and fq.load_lessons("go") == ["Always close http response bodies with defer."])
 check("validate: tasks cannot own acceptance/", lf.validate_plan_tasks([{"id": "T1", "files_owned": ["acceptance/test_x.py"], "verify_cmd": "go test ./x/..."}], "go"))

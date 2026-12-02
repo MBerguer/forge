@@ -870,8 +870,14 @@ HARNESS_API = (
     "          status, body = self.app.post('/api/looks', {...})   # body is parsed JSON when the reply is JSON\n"
     "  self.app.get(path) / post(path, dict) / put / patch / delete(path) -> (status, body)\n"
     "  self.app.upload(path, field, filename, content_bytes, content_type, fields={}) -> (status, body)\n"
+    "  self.app.headers  # dict of the last response headers, lower-case keys (e.g. self.app.headers['location'])\n"
+    "  Redirects are NOT followed: a 302 comes back as status 302.\n"
+    "  The harness starts the app itself. Never call run_cmd, never set PORT, never start servers in a test.\n"
     "  run_cli('args', input_text=None) -> (exit_code, output)   # for CLI products\n"
 )
+
+
+HARNESS_APP_API = {"get", "post", "put", "patch", "delete", "upload", "request", "headers", "base", "port"}
 
 
 def _qa_files(obj) -> list[dict]:
@@ -890,6 +896,11 @@ def _check_test_file(path: str, content: str) -> str | None:
         return f"{path}: has no test methods"
     if re.search(r"skipTest|@unittest\.skip|pytest\.skip", content):
         return f"{path}: never skip a test"
+    unknown = sorted(set(re.findall(r"self\.app\.(\w+)", content)) - HARNESS_APP_API)
+    if unknown:
+        return f"{path}: self.app has no {', '.join(unknown)}. Use only: {', '.join(sorted(HARNESS_APP_API))}"
+    if re.search(r"\bsubprocess\b|\bos\.system\b|PORT=", content):
+        return f"{path}: tests never start processes or set PORT; the harness starts the app"
     return None
 
 
