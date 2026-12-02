@@ -233,6 +233,39 @@ lf.call_llm = lambda *a, **k: ({"content": '{"run_cmd": "PORT=8080 go run ./cmd/
 check("run_cmd derived for a plan with HTTP routes", lf.ensure_run_cmd(_CP, "u", "m") == "go run ./cmd/app serve"
       and lf.load_gate(_CP)["cli_cmd"] == "python3 tool.py")
 lf.call_llm = _orig_llm
+# Integration check: acceptance flat while tasks pass
+check("stall: 4 tasks with no gain", lf.acceptance_stalled([0, 0, 0, 0], 56, 0))
+check("stall: progress is not a stall", not lf.acceptance_stalled([0, 1, 2, 3], 56, 0) and not lf.acceptance_stalled([0, 0, 0, 1], 56, 0))
+check("stall: waits a full window after a check", not lf.acceptance_stalled([0, 0, 0, 0, 0, 0], 56, 4)
+      and lf.acceptance_stalled([0, 0, 0, 0, 0, 0, 0, 0], 56, 4))
+check("stall: all passing is done", not lf.acceptance_stalled([5, 5, 5, 5], 5, 0))
+_fo = "FAIL: test_list (t.T.test_list)\nTraceback...\n  File x\nAssertionError: 1 != 0\nERROR: setUpClass (t.H)\nRuntimeError: app exited"
+check("failing summary keeps names and first errors", "test_list" in lf.failing_summary(_fo) and "AssertionError: 1 != 0" in lf.failing_summary(_fo))
+_IP = pathlib.Path(tempfile.mkdtemp()); (_IP / ".forge").mkdir(); (_IP / ".forge" / "CONTRACT.md").write_text("c")
+_st = {"tasks": [{"id": "T1", "title": "store", "status": "done"}, {"id": "T2", "title": "ui", "status": "pending", "depends_on": ["T1"]}]}
+_orig_llm = lf.call_llm
+lf.call_llm = lambda *a, **k: ({"content": '{"cause": "product", "why": "list is never routed in main", "tasks": [{"title": "Route list and serve in main", "description": "d", "files_owned": ["cmd/app/main.go"], "verify_cmd": "cd /root/app && go build ./..."}]}'}, None, {}, 0)
+check("integration: product cause adds a task before pending work",
+      lf.integration_check(_IP, "u", "m", {"id": "go", "rules": ""}, _st, _fo, 1) == "product"
+      and [t["id"] for t in _st["tasks"]] == ["T1", "I1-T1", "T2"] and _st["tasks"][1]["verify_cmd"] == "go build ./...")
+lf.call_llm = lambda *a, **k: ({"content": '{"cause": "none", "why": "the http tasks are still pending"}'}, None, {}, 0)
+check("integration: none changes nothing", lf.integration_check(_IP, "u", "m", {"id": "go", "rules": ""}, _st, _fo, 2) == "none"
+      and len(_st["tasks"]) == 3)
+lf.call_llm = _orig_llm
+# Exit codes survive trailing cleanup; the probe shows what the real product says
+_sh = lambda c: subprocess.run(lf.keep_exit_code(c), shell=True, capture_output=True).returncode
+check("exit code: cleanup after a failing check keeps the failure", _sh('false; rm -rf "/tmp/forge-none-x"') == 1
+      and _sh("false; echo $?") == 1 and _sh("false || true") == 1 and _sh("true; rm -f /tmp/forge-none-y") == 0)
+check("exit code: quoted semicolons are left alone", lf.keep_exit_code('python3 -c "import a; a.f()"') == 'python3 -c "import a; a.f()"')
+check("exit code: applied to every verify", "__forge_rc" in lf.localize_cmd('go test ./...; rm -rf "$D"', pathlib.Path(tempfile.mkdtemp())))
+_PP = pathlib.Path(tempfile.mkdtemp()); (_PP / ".forge").mkdir()
+(_PP / "cli.py").write_text("import sys\nif sys.argv[1:2] == ['add']: print('ok')\nelse: sys.exit('unknown subcommand ' + sys.argv[1])\n")
+(_PP / ".forge" / "gate.json").write_text('{"cli_cmd": "python3 cli.py"}')
+lf.fq.install_harness(_PP)
+(_PP / "acceptance" / "test_p.py").write_text("from _forge_harness import run_cli\ndef test_a(): run_cli('cli.py add x')\ndef test_b(): run_cli('list --all')\n")
+_pr = lf.probe_product(_PP)
+check("probe: runs each subcommand the tests use and shows the real error",
+      "python3 cli.py add x\n-> exit 0" in _pr and "unknown subcommand list" in _pr)
 _DP = pathlib.Path(tempfile.mkdtemp()); (_DP / ".forge").mkdir()
 (_DP / ".forge" / "tasks.json").write_text('{"tasks":[{"status":"done"},{"status":"split"},{"status":"done"},{"status":"blocked"}]}')
 check("supervisor: counts done tasks for progress", fa.done_count(_DP) == 2)

@@ -22,8 +22,10 @@ import os
 import pathlib
 import re
 import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -31,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -292,6 +294,47 @@ def sanitize_cmd(cmd: str) -> str:
 FOREIGN_CD = re.compile(r"(^|&&|;|\|\|)\s*cd\s+(\"[^\"]*\"|'[^']*'|[^\s;&|]+)\s*(&&|;|$)")
 
 
+CLEANUP_HEADS = {"rm", "echo", "printf", "true", ":", "cd", "exit", "kill", "pkill", "wait", "sleep"}
+
+
+def _top_level_split(cmd: str, sep: str = ";") -> list[str]:
+    """Split on `sep` outside quotes, $( ) and backticks."""
+    parts, cur, q, depth, i = [], [], None, 0, 0
+    while i < len(cmd):
+        c = cmd[i]
+        if q:
+            if c == "\\" and q == '"' and i + 1 < len(cmd):
+                cur.append(cmd[i:i + 2]); i += 2; continue
+            if c == q:
+                q = None
+        elif c in "'\"`":
+            q = c
+        elif cmd.startswith("$(", i):
+            depth += 1; cur.append("$("); i += 2; continue
+        elif c == ")" and depth:
+            depth -= 1
+        elif c == sep and depth == 0:
+            parts.append("".join(cur)); cur = []; i += 1; continue
+        cur.append(c); i += 1
+    parts.append("".join(cur))
+    return parts
+
+
+def keep_exit_code(cmd: str) -> str:
+    """`go test ./...; rm -rf "$DIR"` exits with rm's code, so it passes whatever the tests did.
+    Keep the check's exit code through trailing cleanup, and drop a trailing `|| true`."""
+    c = re.sub(r"\s*\|\|\s*(true|:)\s*$", "", (cmd or "").strip())
+    parts = [x for x in _top_level_split(c) if x.strip()]
+    if len(parts) < 2:
+        return c
+    tail = []
+    while len(parts) > 1 and parts[-1].strip().split()[0] in CLEANUP_HEADS and not re.match(r"\s*exit\s+\$", parts[-1]):
+        tail.insert(0, parts.pop())
+    if not tail:
+        return c
+    return "; ".join(x.strip() for x in parts) + "; __forge_rc=$?; " + "; ".join(x.strip() for x in tail) + "; exit $__forge_rc"
+
+
 def localize_cmd(cmd: str, root: pathlib.Path) -> str:
     """Commands run in the project root. Models often add `cd /root/<name> &&` or `cd /app;` from training data.
     That path does not exist here, so every check fails whatever the code does. Drop each cd to an absolute
@@ -317,7 +360,7 @@ def localize_cmd(cmd: str, root: pathlib.Path) -> str:
             break
         out = new
     out = re.sub(r"^\s*(&&|;|\|\|)\s*", "", out)
-    return out or (cmd or "")
+    return keep_exit_code(out or (cmd or ""))
 
 
 def save_gate_fields(root: pathlib.Path, **fields):
@@ -351,7 +394,7 @@ def load_smoke_cmd(root: pathlib.Path) -> str:
 def run_gate(root: pathlib.Path, stack: dict, include_smoke: bool = False) -> tuple[bool, str]:
     """Project-wide check. Runs after every passing node (stack gate only) and once at acceptance (stack gate + smoke)."""
     commands = [(cmd, cond) for cmd, cond in stack["gate"]]
-    smoke = load_smoke_cmd(root) if include_smoke else ""
+    smoke = localize_cmd(load_smoke_cmd(root), root) if include_smoke else ""
     if smoke:
         commands.append((smoke, lambda _root: True))
     for cmd, cond in commands:
@@ -700,7 +743,7 @@ def classify_failure(api_url: str, model: str, task: dict, err: str) -> str:
         'Output ONLY JSON: {"kind": "..."}'
     )
     user = f"Check command:\n{task.get('verify_cmd', '')}\n\nError:\n{(err or '')[-2000:]}\n\nReturn ONLY the JSON object."
-    msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}], max_tokens=256)
+    msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}], max_tokens=4096)
     kind = str(_parse_json_obj(msg.get("content") or "").get("kind", "")).strip()
     return kind if kind in LLM_KINDS else "logic"
 
@@ -1067,7 +1110,7 @@ def ensure_run_cmd(root: pathlib.Path, api_url: str, model: str) -> str:
     )
     user = (f"SPEC and CONTRACT:\n{docs[:6000]}\n\ncli_cmd: {gate.get('cli_cmd') or '(none)'}\n\n"
             f"Project files:\n{chr(10).join(list_project_files(root))[:1500]}\n\nReturn ONLY the JSON object.")
-    msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}], max_tokens=512)
+    msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}], max_tokens=4096)
     cmd = str(_parse_json_obj(msg.get("content") or "").get("run_cmd", "")).strip()
     if cmd:
         save_gate_fields(root, run_cmd=cmd)
@@ -1166,7 +1209,7 @@ def learn_planner_lesson(api_url: str, model: str, task: dict, old_cmd: str, new
         'Output ONLY JSON: {"lesson": "..."}'
     )
     user = f"Wrong command:\n{old_cmd}\n\nIts error:\n{err[-1200:]}\n\nRepaired command:\n{new_cmd}\n\nReturn ONLY the JSON object."
-    msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}], max_tokens=512)
+    msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}], max_tokens=4096)
     lesson = str(_parse_json_obj(msg.get("content") or "").get("lesson", "")).strip()
     return lesson if fq.add_lesson(PLANNER_LESSONS, lesson) else ""
 
@@ -1179,7 +1222,7 @@ def learn_lesson(api_url: str, model: str, stack: dict, task: dict, first_err: s
         'No project names. Output ONLY JSON: {"lesson": "..."}'
     )
     user = f"Task: {task['title']}\nFirst error:\n{first_err[-1500:]}\n\nReturn ONLY the JSON object."
-    msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}], max_tokens=512)
+    msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}], max_tokens=4096)
     lesson = str(_parse_json_obj(msg.get("content") or "").get("lesson", "")).strip()
     return lesson if fq.add_lesson(stack["id"], lesson) else ""
 
@@ -1442,6 +1485,118 @@ def plan_fix_tasks(root: pathlib.Path, api_url: str, model: str, stack: dict, ac
     return fixes
 
 
+STALL_WINDOW = 4        # tasks done in a row with no acceptance gain before forge looks for the cause
+MAX_INTEGRATION_CHECKS = 3
+
+
+def acceptance_stalled(hist: list[int], total: int, last_check: int, window: int = STALL_WINDOW) -> bool:
+    """hist: acceptance passes after each finished task. True when the last `window` tasks added nothing,
+    the product is not done, and the previous check was at least `window` tasks ago."""
+    if total <= 0 or len(hist) < window or len(hist) - last_check < window:
+        return False
+    recent = hist[-window:]
+    return max(recent) <= recent[0] and recent[-1] < total
+
+
+def failing_summary(out: str, limit: int = 3500) -> str:
+    """The failing test names and the first line of each error, so the Architect sees the pattern."""
+    lines, keep = (out or "").splitlines(), []
+    for i, l in enumerate(lines):
+        if l.startswith(("FAIL:", "ERROR:")):
+            err = next((x for x in lines[i + 1:i + 30] if re.match(r"^\w*(Error|Exception)\b|^AssertionError", x)), "")
+            keep.append(f"{l}\n    {err}")
+    return ("\n".join(keep) or out[-limit:])[:limit]
+
+
+def probe_product(root: pathlib.Path, limit: int = 6) -> str:
+    """Ground truth for the Architect: run the real product the way the acceptance tests do and show what it says."""
+    gate, lines = load_gate(root), []
+    cli = gate.get("cli_cmd", "")
+    if cli:
+        prog = os.path.basename(cli.split()[-1]) if cli.split() else ""
+        seen, calls = set(), []
+        for f in fq.acceptance_files(root):
+            for a in re.findall(r"run_cli\(\s*f?[\"']([^\"'{]+)", f.read_text(encoding="utf-8", errors="ignore")):
+                a = a.strip()
+                if prog and (a == prog or a.startswith(prog + " ")):
+                    a = a[len(prog):].strip()
+                head = a.split()[0] if a.split() else ""
+                if head not in seen:
+                    seen.add(head)
+                    calls.append(a)
+        for a in calls[:limit]:
+            d = tempfile.mkdtemp(prefix="forge-probe-")
+            rc, out, err = run_sh(f"DATA_DIR={d} DB_PATH={d}/app.db {cli} {a}", root, timeout=90)
+            shutil.rmtree(d, ignore_errors=True)
+            lines.append(f"$ {cli} {a}\n-> exit {rc}: {((err or '').strip() + chr(10) + (out or '').strip()).strip()[:300]}")
+    run = gate.get("run_cmd", "")
+    if run:
+        d = tempfile.mkdtemp(prefix="forge-probe-")
+        with socket.socket() as sk:
+            sk.bind(("127.0.0.1", 0))
+            port = sk.getsockname()[1]
+        proc = subprocess.Popen(f"PORT={port} DATA_DIR={d} DB_PATH={d}/app.db {run}", shell=True, cwd=str(root),
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        try:
+            out, _ = proc.communicate(timeout=60)
+            lines.append(f"$ {run}\n-> exited {proc.returncode} before serving: {(out or '').strip()[:400]}")
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, 9)
+            proc.communicate()
+            lines.append(f"$ {run}\n-> still running after 60s (the server starts)")
+        shutil.rmtree(d, ignore_errors=True)
+    return "\n".join(lines) or "(no run_cmd or cli_cmd)"
+
+
+def integration_check(root: pathlib.Path, api_url: str, model: str, stack: dict, state: dict, acc_out: str, n: int) -> str:
+    """Tasks keep passing their own tests while the black-box tests stay flat. The Architect finds the cause the
+    remaining tasks will not fix (a feature never wired into the entry point, wrong data dir, bad tests) and plans
+    a fix now, before the rest is built on top. Returns the cause: product, tests or none."""
+    tasks = state["tasks"]
+    contract = (forge_dir(root) / "CONTRACT.md").read_text(encoding="utf-8")
+    done = [t["title"] for t in tasks if t["status"] == "done"][-15:]
+    pending = [t["title"] for t in tasks if t["status"] == "pending"]
+    sys_prompt = (
+        "You are the Architect. Many tasks passed their own tests, but the black-box acceptance tests did not improve. "
+        "Find the cause that the PENDING tasks will not fix. Typical causes: features built but never wired into the "
+        "entry point or router, a wrong data dir or port, a missing build step, or acceptance tests that contradict "
+        "CONTRACT. If the pending tasks will build what the failing tests need, answer none.\n"
+        f"Stack rules ({stack['id']}): {stack['rules']}\nTests: {TEST_RULE}\nProduct interface: {SERVER_RULE}\n"
+        'Output ONLY JSON: {"cause": "product" | "tests" | "none", "why": "one line", "tasks": [1 to 3 task objects with '
+        '"title", "description", "files_owned", "verify_cmd"]}. tasks only for product. Tasks never edit acceptance/.'
+        + (f"\n{planner_lessons()}" if planner_lessons() else "")
+    )
+    user = (f"Shared Contract:\n{contract[:3000]}\n\nProject files:\n{chr(10).join(list_project_files(root))[:2000]}\n\n"
+            f"Done tasks:\n- " + "\n- ".join(done) + "\n\nPending tasks:\n- " + ("\n- ".join(pending) or "(none)")
+            + f"\n\nFailing acceptance tests:\n{failing_summary(acc_out)}\n\n"
+            f"What the real product says when run like the tests run it (ground truth):\n{probe_product(root)}\n\n"
+            "Return ONLY the JSON object.")
+    msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}], max_tokens=12000)
+    obj = _parse_json_obj(msg.get("content") or "")
+    cause = str(obj.get("cause", "none")).strip().lower()
+    why = str(obj.get("why", ""))[:300]
+    log_event(root, "integration_check", {"n": n, "cause": cause, "why": why})
+    append_progress(root, f"Integration check {n}: acceptance stopped improving. Cause: {cause}. {why}")
+    print(f"[forge] integration check {n}: cause={cause} {why}", flush=True)
+    if cause == "tests":
+        review_acceptance_tests(root, api_url, model, acc_out)
+    elif cause == "product":
+        new, prev = [], None
+        for i, r in enumerate([r for r in (obj.get("tasks") or []) if isinstance(r, dict) and r.get("title")][:3], start=1):
+            tid = f"I{n}-T{i}"
+            new.append({"id": tid, "title": r["title"], "description": r.get("description", ""),
+                        "depends_on": [prev] if prev else [], "files_owned": r.get("files_owned") or [],
+                        "verify_cmd": localize_cmd(r.get("verify_cmd") or "true", root), "depth": 0, "status": "pending",
+                        "attempts": 0, "max_attempts": 3})
+            prev = tid
+        if new:
+            # Run them next: everything still pending is built on top of a working entry point.
+            at = next((i for i, t in enumerate(tasks) if t["status"] == "pending"), len(tasks))
+            tasks[at:at] = new
+            log_event(root, "integration_tasks", {"n": n, "ids": [t["id"] for t in new]})
+    return cause
+
+
 # =========================
 # MAIN RUN LOOP
 # =========================
@@ -1690,6 +1845,18 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                     ar = fq.run_acceptance(root)
                     log_event(root, "acceptance_progress", {"id": task["id"], "passed": ar["passed"], "total": ar["total"]})
                     print(f"[forge] acceptance tests after {task['id']}: {ar['passed']}/{ar['total']}", flush=True)
+                    hist = state.setdefault("acc_hist", [])
+                    hist.append(ar["passed"])
+                    checks = state.get("integration_checks", 0)
+                    if (checks < MAX_INTEGRATION_CHECKS and any(t["status"] == "pending" for t in tasks)
+                            and acceptance_stalled(hist, ar["total"], state.get("integration_at", 0))):
+                        state["integration_checks"] = checks + 1
+                        state["integration_at"] = len(hist)
+                        try:
+                            integration_check(root, arch_url, architect_model, stack, state, ar.get("out", ""), checks + 1)
+                        except Exception as e:
+                            print(f"[forge] integration check failed: {e}", flush=True)
+                    save_tasks(root, state)
             else:
                 attempt_diff = capture_attempt_diff(root)
                 git_rollback_working_tree(root)

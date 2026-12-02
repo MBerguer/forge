@@ -271,7 +271,7 @@ def run_acceptance(root: pathlib.Path, timeout: int = 1200) -> dict:
         r["total"] = declared
     ok = p.returncode == 0 and r["total"] > 0 and r["passed"] == r["total"]
     return {"ok": ok, "present": True, "passed": r["passed"], "total": r["total"],
-            "import_error": r["import_error"], "out": (out or "")[-3000:]}
+            "import_error": r["import_error"], "out": (out or "")[-20000:]}
 
 
 # =========================

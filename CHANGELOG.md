@@ -2,6 +2,15 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-02
+
+### Added
+- Integration check. When 4 tasks in a row pass their own tests but the acceptance score does not move, forge stops and looks for the cause. It runs the real product the way the tests do and shows the Architect what the product says. The Architect then plans fix tasks that run before the rest, asks QA to correct the tests, or decides the pending tasks will fix it. Up to 3 checks per run.
+
+### Fixed
+- A check like `go test ./...; rm -rf "$DIR"` exited with the code of `rm`, so it passed even when the tests failed. Forge now keeps the check's exit code through trailing cleanup and drops a trailing `|| true`. This applies to every task check and to the smoke command.
+- Short Architect calls (diagnosis, lessons, run_cmd) get a larger token budget, so reasoning models do not return an empty answer.
+
 ## [0.4.1] - 2026-12-02
 
 ### Fixed
