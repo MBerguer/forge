@@ -31,7 +31,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -1013,8 +1013,10 @@ HARNESS_API = (
     "  self.app.headers  # dict of the last response headers, lower-case keys (e.g. self.app.headers['location'])\n"
     "  Redirects are NOT followed: a 302 comes back as status 302.\n"
     "  The harness starts the app itself. Never call run_cmd, never set PORT, never start servers in a test.\n"
-    "  run_cli('args', input_text=None) -> (exit_code, output)   # for CLI products\n"
+    "  run_cli('args', input_text=None) -> (exit_code, output)   # for CLI products. args are the arguments only,\n"
+    "      without the program name: run_cli('add --name x'), never run_cli('myapp add --name x').\n"
 )
+HTTP_HINT = re.compile(r"\b(GET|POST|PUT|PATCH|DELETE)\s+/|\bHTTP\b|\bserve\b|\$PORT\b|\blisten", re.I)
 
 
 HARNESS_APP_API = {"get", "post", "put", "patch", "delete", "upload", "request", "headers", "base", "port"}
@@ -1025,7 +1027,7 @@ def _qa_files(obj) -> list[dict]:
     return [f for f in (files or []) if isinstance(f, dict) and f.get("path") and f.get("content")]
 
 
-def _check_test_file(path: str, content: str) -> str | None:
+def _check_test_file(path: str, content: str, gate: dict | None = None) -> str | None:
     if not re.fullmatch(r"acceptance/test_[a-z0-9_]+\.py", path):
         return f"{path}: name it acceptance/test_<area>.py"
     try:
@@ -1041,11 +1043,46 @@ def _check_test_file(path: str, content: str) -> str | None:
         return f"{path}: self.app has no {', '.join(unknown)}. Use only: {', '.join(sorted(HARNESS_APP_API))}"
     if re.search(r"\bsubprocess\b|\bos\.system\b|PORT=", content):
         return f"{path}: tests never start processes or set PORT; the harness starts the app"
+    if gate is not None and "AppTest" in content and not gate.get("run_cmd"):
+        return f"{path}: the product has no run_cmd, so AppTest cannot start it. Test it through run_cli only."
     return None
+
+
+def ensure_run_cmd(root: pathlib.Path, api_url: str, model: str) -> str:
+    """A product with HTTP routes needs run_cmd, or every HTTP acceptance test fails before it starts.
+    When the plan left it empty, the Architect derives it from SPEC, CONTRACT and the CLI."""
+    gate = load_gate(root)
+    if gate.get("run_cmd"):
+        return gate["run_cmd"]
+    fd = forge_dir(root)
+    docs = "\n".join((fd / n).read_text(encoding="utf-8") for n in ("SPEC.md", "CONTRACT.md") if (fd / n).exists())
+    uses_app = any("AppTest" in f.read_text(encoding="utf-8") for f in fq.acceptance_files(root))
+    if not (uses_app or HTTP_HINT.search(docs)):
+        return ""
+    sys_prompt = (
+        "A product plan has HTTP routes but no command to start the server. Give the shell command that starts the "
+        "server in the foreground from the project root. It must read the port from $PORT and must not set PORT, "
+        f"DATA_DIR or DB_PATH. {SERVER_RULE}\n"
+        'Output ONLY JSON: {"run_cmd": "..."} or {"run_cmd": ""} if the product has no HTTP server.'
+    )
+    user = (f"SPEC and CONTRACT:\n{docs[:6000]}\n\ncli_cmd: {gate.get('cli_cmd') or '(none)'}\n\n"
+            f"Project files:\n{chr(10).join(list_project_files(root))[:1500]}\n\nReturn ONLY the JSON object.")
+    msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}], max_tokens=512)
+    cmd = str(_parse_json_obj(msg.get("content") or "").get("run_cmd", "")).strip()
+    if cmd:
+        save_gate_fields(root, run_cmd=cmd)
+        log_event(root, "run_cmd_derived", {"run_cmd": cmd[:200]})
+        append_progress(root, f"The plan had HTTP routes but no run_cmd. Derived: `{cmd}`")
+        print(f"[forge] derived run_cmd: {cmd}", flush=True)
+    return load_gate(root).get("run_cmd", "")
 
 
 def write_acceptance_tests(root: pathlib.Path, api_url: str, model: str, stack: dict, idea_text: str) -> int:
     """QA role: black-box tests from IDEA, SPEC and CONTRACT, written before any code. Workers cannot edit them."""
+    try:
+        ensure_run_cmd(root, api_url, model)
+    except Exception as e:
+        print(f"[forge] run_cmd check failed: {e}", flush=True)
     gate = load_gate(root)
     if not gate.get("run_cmd") and not gate.get("cli_cmd"):
         append_progress(root, "QA skipped: the plan declares no run_cmd or cli_cmd.")
@@ -1072,10 +1109,10 @@ def write_acceptance_tests(root: pathlib.Path, api_url: str, model: str, stack: 
             files = _qa_files(extract_json_block(msg.get("content") or ""))
         except Exception:
             files = []
-        errors = [e for f in files[:4] if (e := _check_test_file(f["path"], f["content"]))] or ([] if files else ["Return at least one test file."])
+        errors = [e for f in files[:4] if (e := _check_test_file(f["path"], f["content"], gate))] or ([] if files else ["Return at least one test file."])
         if not errors:
             break
-    good = [f for f in files[:4] if not _check_test_file(f["path"], f["content"])]
+    good = [f for f in files[:4] if not _check_test_file(f["path"], f["content"], gate)]
     for f in good:
         (root / f["path"]).write_text(f["content"], encoding="utf-8")
     n_tests = sum(f["content"].count("def test_") for f in good)
@@ -1102,7 +1139,7 @@ def review_acceptance_tests(root: pathlib.Path, api_url: str, model: str, failin
     obj = extract_json_block(msg.get("content") or "")
     changed = 0
     for f in _qa_files(obj):
-        if (root / f["path"]).exists() and not _check_test_file(f["path"], f["content"]):
+        if (root / f["path"]).exists() and not _check_test_file(f["path"], f["content"], load_gate(root)):
             (root / f["path"]).write_text(f["content"], encoding="utf-8")
             changed += 1
     if changed:
@@ -1430,6 +1467,11 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
     arch_url = architect_api_url or api_url
     lock_handle = acquire_lock(root)
     try:
+        if fq.acceptance_files(root) and not load_gate(root).get("run_cmd"):
+            try:
+                ensure_run_cmd(root, arch_url, architect_model)
+            except Exception as e:
+                print(f"[forge] run_cmd check failed: {e}", flush=True)
         if replan:
             # Every retry failed on the blocked nodes: the Architect plans a new approach for each one.
             state = load_tasks(root)

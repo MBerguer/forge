@@ -203,6 +203,36 @@ lf.call_llm = _orig_llm
 check("decide: re-plan after retries while time is left", fa.decide(2, {**C0, "unblocks": 2, "hours_left": 5})[0] == "restart_replan"
       and fa.decide(2, {**C0, "unblocks": 2, "hours_left": 0.5})[0] == "finish"
       and fa.decide(2, {**C0, "unblocks": 2, "replans": 3, "hours_left": 5})[0] == "finish")
+# QA and harness: program name in run_cli args, AppTest without run_cmd, run_cmd derived by the Architect
+_CP = pathlib.Path(tempfile.mkdtemp()); (_CP / ".forge").mkdir()
+(_CP / "tool.py").write_text("import sys; print('ARGS=' + ' '.join(sys.argv[1:]))\n")
+(_CP / ".forge" / "gate.json").write_text('{"cli_cmd": "python3 tool.py"}')
+lf.fq.install_harness(_CP)
+(_CP / "acceptance" / "test_cli.py").write_text(
+    "import unittest\nfrom _forge_harness import run_cli\n"
+    "class T(unittest.TestCase):\n"
+    "    def test_with_name(self):\n        self.assertIn('ARGS=add x', run_cli('tool.py add x')[1])\n"
+    "    def test_without_name(self):\n        self.assertIn('ARGS=add x', run_cli('add x')[1])\n")
+(_CP / "store.py").write_text("import os, sys\np = os.path.join(os.environ['DATA_DIR'], 'n')\n"
+    "n = int(open(p).read()) if os.path.exists(p) else 0\nif sys.argv[1:] == ['add']: open(p, 'w').write(str(n + 1))\nprint(n)\n")
+(_CP / "acceptance" / "test_state.py").write_text(
+    "import unittest, _forge_harness as h\n"
+    "class S(unittest.TestCase):\n"
+    "    def _run(self, a):\n        h.CLI_CMD = 'python3 store.py'; h._PROG = 'store.py'; return h.run_cli(a)[1].strip()\n"
+    "    def test_a_add_then_count(self):\n        self._run('add'); self._run('add'); self.assertEqual(self._run('count'), '2')\n"
+    "    def test_b_isolated(self):\n        self.assertEqual(self._run('count'), '0')\n")
+_ar = lf.fq.run_acceptance(_CP)
+check("harness: run_cli drops a repeated program name, keeps data within a test, isolates tests",
+      _ar["passed"] == 4 and _ar["total"] == 4)
+check("qa: AppTest rejected when there is no run_cmd",
+      lf._check_test_file("acceptance/test_h.py", "from _forge_harness import AppTest\nclass A(AppTest):\n    def test_x(self): pass\n", {"cli_cmd": "x"})
+      and not lf._check_test_file("acceptance/test_h.py", "from _forge_harness import AppTest\nclass A(AppTest):\n    def test_x(self): pass\n", {"run_cmd": "x"}))
+(_CP / ".forge" / "SPEC.md").write_text("The `serve` command exposes GET /api/v1/looks on $PORT.")
+_orig_llm = lf.call_llm
+lf.call_llm = lambda *a, **k: ({"content": '{"run_cmd": "PORT=8080 go run ./cmd/app serve"}'}, None, {}, 0)
+check("run_cmd derived for a plan with HTTP routes", lf.ensure_run_cmd(_CP, "u", "m") == "go run ./cmd/app serve"
+      and lf.load_gate(_CP)["cli_cmd"] == "python3 tool.py")
+lf.call_llm = _orig_llm
 _DP = pathlib.Path(tempfile.mkdtemp()); (_DP / ".forge").mkdir()
 (_DP / ".forge" / "tasks.json").write_text('{"tasks":[{"status":"done"},{"status":"split"},{"status":"done"},{"status":"blocked"}]}')
 check("supervisor: counts done tasks for progress", fa.done_count(_DP) == 2)

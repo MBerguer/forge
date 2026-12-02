@@ -2,6 +2,16 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-12-02
+
+### Fixed
+- `run_cli` drops the program name when a test repeats it (`run_cli("app add x")`). Before, the CLI got the name twice and every CLI test failed.
+- `run_cli` keeps one data directory per test. A test that runs `add` and then `list` now sees its own data, and tests stay isolated from each other.
+- A plan with HTTP routes but no `run_cmd` gets one from the Architect. QA can no longer write HTTP tests for a product with no `run_cmd`.
+- The acceptance harness is reinstalled on every run, so existing projects get harness fixes.
+
+Found on a real Go run that scored 0 of 56 acceptance tests while the product partly worked.
+
 ## [0.4.0] - 2026-12-02
 
 ### Added

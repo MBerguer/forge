@@ -179,10 +179,39 @@ class AppTest(unittest.TestCase):
         cls.app.stop()
 
 
+try:
+    _PROG = os.path.basename(shlex.split(CLI_CMD)[-1]) if CLI_CMD else ""
+except ValueError:
+    _PROG = ""
+
+
+_CLI_DIRS = {}
+
+
+def _cli_data_dir():
+    """One data dir per test, so `add` then `list` in the same test share a database and tests stay isolated."""
+    import inspect
+    key = "module"
+    for fr in inspect.stack()[2:]:
+        obj = fr.frame.f_locals.get("self") or fr.frame.f_locals.get("cls")
+        if isinstance(obj, unittest.TestCase):
+            key = obj.id()
+            break
+        if isinstance(obj, type) and issubclass(obj, unittest.TestCase):
+            key = obj.__name__
+            break
+    if key not in _CLI_DIRS:
+        _CLI_DIRS[key] = tempfile.mkdtemp(prefix="forge-cli-")
+    return _CLI_DIRS[key]
+
+
 def run_cli(args="", input_text=None, timeout=60):
     if not CLI_CMD:
         raise RuntimeError("no cli_cmd in .forge/gate.json")
-    tmp = tempfile.mkdtemp(prefix="forge-cli-")
+    args = (args or "").strip()
+    if _PROG and (args == _PROG or args.startswith(_PROG + " ")):
+        args = args[len(_PROG):].lstrip()  # tests often repeat the program name: run_cli("app add x")
+    tmp = _cli_data_dir()
     env = {**os.environ, "DATA_DIR": tmp, "DB_PATH": os.path.join(tmp, "app.db")}
     p = subprocess.run(f"{CLI_CMD} {args}", shell=True, cwd=str(ROOT), env=env, input=input_text,
                        capture_output=True, text=True, timeout=timeout)
@@ -225,8 +254,7 @@ def run_acceptance(root: pathlib.Path, timeout: int = 1200) -> dict:
     files = acceptance_files(root)
     if not files:
         return {"ok": True, "present": False, "passed": 0, "total": 0, "out": ""}
-    if not (root / ACCEPT_DIR / HARNESS_NAME).exists():
-        install_harness(root)
+    install_harness(root)  # forge owns the harness: every run gets the current version
     cmd = ["python3", "-m", "unittest", "discover", "-s", ACCEPT_DIR, "-p", "test_*.py", "-t", ACCEPT_DIR]
     p = subprocess.Popen(cmd, cwd=str(root), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
     try:
