@@ -73,7 +73,7 @@ def handle(msg: dict) -> dict | None:
         return None
     if method == "initialize":
         result = {"protocolVersion": params.get("protocolVersion", PROTOCOL), "capabilities": {"tools": {}},
-                  "serverInfo": {"name": "local-forge", "version": "0.3.0"}}
+                  "serverInfo": {"name": "local-forge", "version": "0.3.1"}}
     elif method == "tools/list":
         result = {"tools": TOOLS}
     elif method == "tools/call":

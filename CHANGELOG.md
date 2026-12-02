@@ -2,6 +2,12 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-02
+
+### Fixed
+- The Python gate calls `python3` and falls back to `unittest` when pytest is not installed. Before, it failed on every machine without pytest or without a `python` binary. Found by CI.
+- Supervisor tests use a fake LLM server, so CI runs green on machines with no LLM.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added
@@ -11,7 +17,6 @@ All notable changes to forge. The format follows [Keep a Changelog](https://keep
 - Contributor docs, issue and PR templates.
 
 ### Fixed
-- The Python gate calls `python3` and falls back to `unittest` when pytest is not installed. Before, it failed on every machine without pytest or without a `python` binary. Found by CI.
 - The acceptance harness returns redirects as is and exposes response headers.
 - Tests that never ran (the app did not start) count as failed in the acceptance score.
 - QA tests that call an unknown harness method, start processes or set `PORT` are rejected and rewritten.
@@ -41,6 +46,7 @@ All notable changes to forge. The format follows [Keep a Changelog](https://keep
 ### Added
 - First recursive divide-and-conquer engine: Architect plan, Ralph loop worker, `verify_cmd` per task, split on failure, lock file and resume.
 
+[0.3.1]: https://github.com/MBerguer/forge/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/MBerguer/forge/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/MBerguer/forge/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/MBerguer/forge/releases/tag/v0.1.0
