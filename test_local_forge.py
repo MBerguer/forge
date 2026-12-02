@@ -91,6 +91,12 @@ check("diag relative module is verify", lf.diagnose_failure("Error: Cannot find 
 check("diag timeout", lf.diagnose_failure("TIMEOUT: command exceeded 120s") == "timeout")
 check("diag gate", lf.diagnose_failure("PROJECT GATE FAILED (node):\n...") == "gate")
 check("diag rust", lf.diagnose_failure("error[E0425]: cannot find function `foo`") == "interface_mismatch")
+check("diag cd to missing dir is verify", lf.diagnose_failure("/bin/sh: line 0: cd: /root/app: No such file or directory") == "verify_broken")
+_R = pathlib.Path(tempfile.mkdtemp())
+check("localize: drops cd outside project", lf.localize_cmd("cd /root/mitame && go vet ./... && go test ./...", _R) == "go vet ./... && go test ./..."
+      and lf.localize_cmd("cd /app; npm test", _R) == "npm test")
+check("localize: keeps relative and in-project cd", lf.localize_cmd("cd web && npm test", _R) == "cd web && npm test"
+      and lf.localize_cmd(f"cd {_R} && make", _R) == f"cd {_R} && make")
 check("diag default logic", lf.diagnose_failure("AssertionError: 4 != 5") == "logic")
 check("diagnosis text has hint", lf.with_diagnosis("is not a function").startswith("DIAGNOSIS: interface_mismatch."))
 
@@ -158,6 +164,9 @@ check("intake: prompt beats model", cfg3["stack"] == "python" and cfg3["hours"] 
 C0 = {"restarts": 0, "unblocks": 0, "accept_retries": 0}
 check("decide: done", fa.decide(0, C0)[0] == "finish")
 check("decide: blocked retries", fa.decide(2, C0)[0] == "restart_unblock" and fa.decide(2, {**C0, "unblocks": 2})[0] == "finish")
+_DP = pathlib.Path(tempfile.mkdtemp()); (_DP / ".forge").mkdir()
+(_DP / ".forge" / "tasks.json").write_text('{"tasks":[{"status":"done"},{"status":"split"},{"status":"done"},{"status":"blocked"}]}')
+check("supervisor: counts done tasks for progress", fa.done_count(_DP) == 2)
 check("decide: acceptance gets one more set", fa.decide(3, C0)[0] == "restart_reset_fix" and fa.decide(3, {**C0, "accept_retries": 1})[0] == "finish")
 check("decide: crash restarts then gives up", fa.decide(1, C0)[0] == "restart" and fa.decide(-9, {**C0, "restarts": 8})[0] == "finish")
 check("decide: lock waits", fa.decide(5, C0)[0] == "wait")

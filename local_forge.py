@@ -30,7 +30,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -288,11 +288,45 @@ def sanitize_cmd(cmd: str) -> str:
     return HARNESS_ENV.sub("", cmd or "").strip()
 
 
+FOREIGN_CD = re.compile(r"(^|&&|;|\|\|)\s*cd\s+(\"[^\"]*\"|'[^']*'|[^\s;&|]+)\s*(&&|;|$)")
+
+
+def localize_cmd(cmd: str, root: pathlib.Path) -> str:
+    """Commands run in the project root. Models often add `cd /root/<name> &&` or `cd /app;` from training data.
+    That path does not exist here, so every check fails whatever the code does. Drop each cd to an absolute
+    path outside the project and keep relative cd steps."""
+    root_s = str(pathlib.Path(root).resolve())
+
+    def fix(m):
+        target = m.group(2).strip("'\"")
+        if not target.startswith(("/", "~", "$HOME")):
+            return m.group(0)
+        try:
+            inside = str(pathlib.Path(os.path.expanduser(target.replace("$HOME", "~"))).resolve()).startswith(root_s)
+        except Exception:
+            inside = False
+        if inside:
+            return m.group(0)
+        return m.group(1) + (" " if m.group(1) and m.group(3) else "")
+
+    out = cmd or ""
+    for _ in range(5):
+        new = FOREIGN_CD.sub(fix, out).strip()
+        if new == out:
+            break
+        out = new
+    out = re.sub(r"^\s*(&&|;|\|\|)\s*", "", out)
+    return out or (cmd or "")
+
+
 def save_gate_fields(root: pathlib.Path, **fields):
     """gate.json holds the Architect's smoke_cmd, run_cmd and cli_cmd. Empty values never erase a saved one."""
     for k in ("run_cmd", "cli_cmd"):
         if fields.get(k):
             fields[k] = sanitize_cmd(fields[k])
+    for k in ("smoke_cmd", "run_cmd", "cli_cmd"):
+        if fields.get(k):
+            fields[k] = localize_cmd(fields[k], root)
     data = load_gate(root)
     data.update({k: str(v).strip() for k, v in fields.items() if v and str(v).strip()})
     gate_file(root).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
@@ -552,7 +586,7 @@ def next_ready_task(tasks: list[dict]) -> dict | None:
 
 
 BROKEN_VERIFY_PATTERNS = re.compile(
-    r"ReferenceError|SyntaxError|Unexpected (token|identifier)|is not defined|Cannot find module|MODULE_NOT_FOUND"
+    r"cd: [^\n]*No such file or directory|can't cd to|ReferenceError|SyntaxError|Unexpected (token|identifier)|is not defined|Cannot find module|MODULE_NOT_FOUND"
 )
 
 
@@ -765,7 +799,7 @@ def run_plan(root: pathlib.Path, api_url: str, model: str, idea_text: str, stack
         '    - "description": exact self-contained instructions (max 1-2 files owned per task)\n'
         '    - "depends_on": list of prior task IDs\n'
         '    - "files_owned": list of relative file paths this task creates/edits\n'
-        '    - "verify_cmd": a fast, deterministic shell command executed directly in the project root returning exit 0 ONLY if this task works '
+        '    - "verify_cmd": a fast, deterministic shell command executed directly in the project root (never cd to an absolute path) returning exit 0 ONLY if this task works '
         f'(e.g. "{stack["verify_example"]}"). NEVER use `cd /tmp && cp ...` or commands that hang/listen forever.\n'
         '    - "complexity": 1 to 10, how hard this task is for a small local model working alone\n'
         "CRITICAL RULES:\n"
@@ -1057,6 +1091,7 @@ def split_task_recursively(root: pathlib.Path, api_url: str, model: str, task: d
 def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict, prior_error: str = "", dep_context: str = "",
                         lessons: str = "") -> tuple[bool, str]:
     """Run a single atomic task in a FRESH context window (Ralph Loop), then run verify_cmd."""
+    task["verify_cmd"] = localize_cmd(task.get("verify_cmd") or "", root)
     contract = (forge_dir(root) / "CONTRACT.md").read_text(encoding="utf-8")
     files = list_project_files(root)
 
@@ -1123,6 +1158,7 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
             messages.append({"role": "tool", "tool_call_id": tc["id"], "name": fn["name"], "content": res})
         if wrote:
             # Run the verify for the worker after each edit turn: it saves a tool turn and stops the loop on success.
+            task["verify_cmd"] = localize_cmd(task["verify_cmd"], root)
             vrc, vout, verr = run_sh(task["verify_cmd"], root, timeout=120)
             vcomb = (vout + "\n" + verr).strip()
             if vrc == 0 and not find_fake_pass(vcomb):
@@ -1132,6 +1168,7 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
             messages.append({"role": "user", "content": f"[forge] verify_cmd after your edits: FAIL (exit={vrc})\n```\n{tail}\n```\nFix the cause and write the files again."})
 
     # Deterministic Verification Gate (ground truth)
+    task["verify_cmd"] = localize_cmd(task["verify_cmd"], root)
     rc, out, err = run_sh(task["verify_cmd"], root, timeout=120)
     combined = (out + "\n" + err).strip()
     passed = rc == 0

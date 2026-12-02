@@ -38,7 +38,7 @@ DEFAULT_HOURS = 24.0
 STALL_MINUTES = float(os.environ.get("FORGE_STALL_MINUTES", "50"))  # worst LLM retry chain is about 46 min
 MAX_CRASH_RESTARTS = 8
 BACKOFF_BASE = float(os.environ.get("FORGE_BACKOFF_BASE", "30"))  # seconds; doubles per crash, capped at 10 min
-MAX_UNBLOCKS = 2
+MAX_UNBLOCKS = 2  # blocked runs in a row that finish no task; a run that makes progress resets the count
 MAX_ACCEPT_RETRIES = 1
 
 
@@ -488,6 +488,11 @@ def cmd_doctor(args) -> int:
 # =========================
 # SUPERVISOR
 # =========================
+def done_count(project: pathlib.Path) -> int:
+    tasks = read_json(project / ".forge" / "tasks.json", {}).get("tasks") or []
+    return sum(1 for t in tasks if t.get("status") == "done")
+
+
 def decide(code: int, c: dict) -> tuple[str, str]:
     """Pure decision table from a run's exit code and the supervisor counters."""
     lf = _lf()
@@ -570,6 +575,7 @@ def cmd_supervise(args) -> int:
         if unblock_next:
             cmd.append("--unblock")
         log = project / ".forge" / f"run-sup-{n:02d}.log"
+        done_before = done_count(project)
         with log.open("ab") as fh:
             child = subprocess.Popen(cmd, cwd=str(project), stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                      start_new_session=True, env={**os.environ, "PYTHONUNBUFFERED": "1"})
@@ -583,6 +589,9 @@ def cmd_supervise(args) -> int:
             elif time.time() > deadline + 300:
                 kill_group(child.pid)
         code = child.wait()
+        if code == lf.EXIT_BLOCKED and done_count(project) > done_before and sup["unblocks"]:
+            note(f"run {n} finished {done_count(project) - done_before} task(s) before it blocked, so the retry count starts again")
+            sup["unblocks"] = 0
         action, why = decide(code, sup)
         save(last_exit=code, last_decision=f"{action}: {why}")
         if action == "finish":

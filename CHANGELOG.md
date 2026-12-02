@@ -2,6 +2,13 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.2] - 2026-12-02
+
+### Fixed
+- Commands drop any `cd` to an absolute path outside the project. Models often write `cd /root/<name> &&` from training data. On a real 24h Go run, this made every verify fail whatever the code did, caused 9 needless splits and stopped the run after 3 hours.
+- `cd: ... No such file or directory` is diagnosed as a broken verify, so the Architect repairs the command and the worker is not blamed.
+- The supervisor keeps retrying blocked runs while they still finish tasks. It stops only after 2 blocked runs in a row with no progress.
+
 ## [0.3.1] - 2026-12-02
 
 ### Fixed
