@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.2"
+__version__ = "0.5.3"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -410,7 +410,9 @@ def run_gate(root: pathlib.Path, stack: dict, include_smoke: bool = False) -> tu
         if fake:
             return False, f"$ {cmd}\nexit 0, but the output shows a check that did not really run: '{fake}'\n" + combined[-800:]
     miss = check_wired(root, load_gate(root).get("wired", "").split())
-    if miss:   # a command that was wired before is unknown again
+    if not miss and load_gate(root).get("serves") == "yes":
+        miss = check_serves(root)
+    if miss:   # a command that was wired, or a server that listened on $PORT, broke again
         return False, miss
     return True, ""
 
@@ -657,6 +659,7 @@ def is_weak_verify(vc: str) -> bool:
 # Ordered: the first matching class wins. Each class maps to a remedy in run_loop.
 FAILURE_CLASSES = [
     ("fake_pass", re.compile(r"did not really run")),
+    ("not_serving", re.compile(r"NOT SERVING:|did not listen on \$PORT")),
     ("unwired", re.compile(r"NOT WIRED:|unknown (?:sub)?command|invalid choice: '|No such command", re.I)),
     ("timeout", re.compile(r"TIMEOUT: command exceeded")),
     ("gate", re.compile(r"PROJECT GATE FAILED")),
@@ -677,6 +680,9 @@ FAILURE_HINTS = {
     "interface_mismatch": "The code calls a name or shape that does not exist. Use the exact exports shown in the dependency code and CONTRACT.",
     "verify_broken": "The verify command itself is broken (syntax or bad path).",
     "logic": "The code runs but gives the wrong result. Split into smaller steps that isolate the wrong behavior.",
+    "not_serving": "The server runs but the tests cannot reach it. It must read PORT from the environment and listen on "
+                   "that port, with its data under DATA_DIR. Pass the PORT value to the listener and remove any fixed port. "
+                   "Building is not proof: start the real server with a PORT and connect to it.",
     "unwired": "The program does not know a command that the code defines. The entry point never reaches that code, "
                "often because two dispatchers exist and main calls the other one. Register the command in the dispatcher "
                "that main really calls, and delete the unused dispatcher. Building is not proof: run the real program.",
@@ -684,7 +690,7 @@ FAILURE_HINTS = {
              "the environment is wrong (bad path, wrong directory, wrong test name, missing setup). Fix the command.",
 }
 VERIFY_FAULTS = {"fake_pass", "timeout", "verify_broken", "stuck"}   # remedy: repair the verify_cmd
-NO_SPLIT = {"missing_dependency", "interface_mismatch", "gate", "stuck", "unwired"}  # remedy: rewrite, skip the split
+NO_SPLIT = {"missing_dependency", "interface_mismatch", "gate", "stuck", "unwired", "not_serving"}  # remedy: rewrite, skip the split
 LLM_KINDS = ("logic", "verify_broken", "missing_dependency", "interface_mismatch")
 
 
@@ -1491,9 +1497,9 @@ def plan_fix_tasks(root: pathlib.Path, api_url: str, model: str, stack: dict, ac
         f"Shared Contract:\n{contract[:3000]}\n\nProject files:\n{files[:2500]}\n\n"
         f"Acceptance output:\n{with_diagnosis(acceptance_out)[:3000]}\n\n"
     )
-    wiring, unwired, wiring_files = wiring_report(root, acceptance_out + "\n" + probe_product(root))
-    if unwired:
-        user_prompt += f"{wiring}\n\nThis is the cause. The first task wires these commands into the dispatcher that main calls.\n\n"
+    faults = product_faults(root, acceptance_out + "\n" + probe_product(root))
+    if faults["title"]:
+        user_prompt += f"{faults['report']}\n\nThis is the cause. The first task must: {faults['title'][21:]}.\n\n"
     user_prompt += "Return ONLY the JSON array."
     msg, _, _, dt = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}], max_tokens=4096)
     raw = extract_json_block(msg.get("content") or "")
@@ -1509,13 +1515,12 @@ def plan_fix_tasks(root: pathlib.Path, api_url: str, model: str, stack: dict, ac
             "attempts": 0, "max_attempts": 3,
         })
         prev = tid
-    if unwired:
+    if faults["title"]:
         if not fixes:
-            fixes.append({"id": f"F{round_num}-T1", "title": f"Wire {', '.join(unwired)} into the dispatcher that main calls",
-                          "description": "", "depends_on": [], "files_owned": wiring_files, "verify_cmd": "true",
+            fixes.append({"id": f"F{round_num}-T1", "title": faults["title"], "description": "", "depends_on": [],
+                          "files_owned": faults["files"], "verify_cmd": "true",
                           "depth": 0, "status": "pending", "attempts": 0, "max_attempts": 3})
-        fixes[0]["must_wire"] = unwired
-        fixes[0]["description"] = (fixes[0]["description"] + "\n\n" + wiring)[:4000]
+        apply_faults(fixes[0], faults)
     log_event(root, "fix_planned", {"round": round_num, "count": len(fixes), "dt_s": dt})
     append_progress(root, f"Acceptance fix round {round_num}: {len(fixes)} task(s) planned.")
     return fixes
@@ -1567,20 +1572,8 @@ def probe_product(root: pathlib.Path, limit: int = 6) -> str:
             lines.append(f"$ {cli} {a}\n-> exit {rc}: {((err or '').strip() + chr(10) + (out or '').strip()).strip()[:300]}")
     run = gate.get("run_cmd", "")
     if run:
-        d = tempfile.mkdtemp(prefix="forge-probe-")
-        with socket.socket() as sk:
-            sk.bind(("127.0.0.1", 0))
-            port = sk.getsockname()[1]
-        proc = subprocess.Popen(f"PORT={port} DATA_DIR={d} DB_PATH={d}/app.db {run}", shell=True, cwd=str(root),
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
-        try:
-            out, _ = proc.communicate(timeout=60)
-            lines.append(f"$ {run}\n-> exited {proc.returncode} before serving: {(out or '').strip()[:400]}")
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, 9)
-            proc.communicate()
-            lines.append(f"$ {run}\n-> still running after 60s (the server starts)")
-        shutil.rmtree(d, ignore_errors=True)
+        miss = check_serves(root, timeout=60)
+        lines.append(f"$ {run}\n-> " + (miss or "listens on $PORT (the server starts and answers)"))
     return "\n".join(lines) or "(no run_cmd or cli_cmd)"
 
 
@@ -1682,6 +1675,77 @@ def check_wired(root: pathlib.Path, commands: list[str], timeout: int = 60) -> s
     return None
 
 
+def check_serves(root: pathlib.Path, timeout: int = 90) -> str | None:
+    """Starts run_cmd the way the tests do. None when it listens on $PORT, else the evidence."""
+    run = load_gate(root).get("run_cmd", "")
+    if not run:
+        return None
+    d = tempfile.mkdtemp(prefix="forge-serve-")
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]
+    log = pathlib.Path(d) / "out.log"
+    proc = subprocess.Popen(f"PORT={port} DATA_DIR={d} DB_PATH={d}/app.db {run}", shell=True, cwd=str(root),
+                            stdout=log.open("wb"), stderr=subprocess.STDOUT, start_new_session=True)
+    out = lambda: log.read_text(encoding="utf-8", errors="ignore").strip()[-600:]
+    msg, end, look = None, time.time() + timeout, time.time() + 5
+    try:
+        while True:
+            if proc.poll() is not None:
+                msg = f"NOT SERVING: `{run}` exited {proc.returncode} before it listened on $PORT={port}:\n{out()}"
+                break
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    break
+            except OSError:
+                time.sleep(0.5)
+            if time.time() > look:
+                look = time.time() + 5
+                other = [x for x in fq.listen_ports(proc.pid) if x != port]
+                if other:
+                    msg = (f"NOT SERVING: `{run}` listens on port {other[0]} while $PORT={port}. "
+                           f"It must listen on the port in $PORT:\n{out()}")
+                    break
+            if time.time() > end:
+                msg = f"NOT SERVING: `{run}` did not listen on $PORT={port} within {timeout}s:\n{out()}"
+                break
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, 9)
+            except OSError:
+                pass
+            proc.wait()
+        shutil.rmtree(d, ignore_errors=True)
+    return msg
+
+
+def product_faults(root: pathlib.Path, evidence: str) -> dict:
+    """Measured faults of the entry point, found in what the real program printed: commands it does not know
+    although the code defines them, and a server that does not listen on $PORT."""
+    wiring, unwired, files = wiring_report(root, evidence)
+    m = re.search(r"NOT SERVING:[^\n]*(?:\n(?!\$ |-> )[^\n]*){0,6}", evidence or "")
+    serving = m.group(0).strip() if m else None
+    if serving and not files:
+        files = sorted(str(rel) for f, rel in _source_files(root)
+                       if MAIN_MARK.search(t := f.read_text(encoding="utf-8", errors="ignore")) or "PORT" in t)[:6]
+    fixes = ([f"wire {', '.join(unwired)} into the dispatcher that main calls"] if unwired else []) + \
+            (["make the server listen on the port in $PORT"] if serving else [])
+    report = "\n\n".join(x for x in (wiring, f"SERVER (checked by starting run_cmd with a PORT):\n{serving}" if serving else "") if x)
+    return {"report": report, "unwired": unwired, "serving": serving, "files": files,
+            "title": ("Fix the entry point: " + " and ".join(fixes)) if fixes else ""}
+
+
+def apply_faults(task: dict, faults: dict) -> dict:
+    """The task gets the evidence, and it passes only when the real program shows the fault is gone."""
+    if faults["unwired"]:
+        task["must_wire"] = faults["unwired"]
+    if faults["serving"]:
+        task["must_serve"] = True
+    task["description"] = (task.get("description", "") + "\n\n" + faults["report"])[:4000]
+    return task
+
+
 def integration_check(root: pathlib.Path, api_url: str, model: str, stack: dict, state: dict, acc_out: str, n: int) -> str:
     """Tasks keep passing their own tests while the black-box tests stay flat. The Architect finds the cause the
     remaining tasks will not fix (a feature never wired into the entry point, wrong data dir, bad tests) and plans
@@ -1691,7 +1755,7 @@ def integration_check(root: pathlib.Path, api_url: str, model: str, stack: dict,
     done = [t["title"] for t in tasks if t["status"] == "done"][-15:]
     pending = [t["title"] for t in tasks if t["status"] == "pending"]
     probe = probe_product(root)
-    wiring, unwired, wiring_files = wiring_report(root, probe)
+    faults = product_faults(root, probe + "\n" + acc_out)
     sys_prompt = (
         "You are the Architect. Many tasks passed their own tests, but the black-box acceptance tests did not improve. "
         "Find the cause that the PENDING tasks will not fix. Typical causes: features built but never wired into the "
@@ -1706,18 +1770,17 @@ def integration_check(root: pathlib.Path, api_url: str, model: str, stack: dict,
             f"Done tasks:\n- " + "\n- ".join(done) + "\n\nPending tasks:\n- " + ("\n- ".join(pending) or "(none)")
             + f"\n\nFailing acceptance tests:\n{failing_summary(acc_out)}\n\n"
             f"What the real product says when run like the tests run it (ground truth):\n{probe}\n\n"
-            + (f"{wiring}\n\nThis is the cause. Plan the wiring fix first: edit the dispatcher that main calls.\n\n" if unwired else "")
+            + (f"{faults['report']}\n\nThis is the cause. The first task must: {faults['title'][21:]}.\n\n" if faults["title"] else "")
             + "Return ONLY the JSON object.")
     msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}], max_tokens=12000)
     obj = _parse_json_obj(msg.get("content") or "")
     cause = str(obj.get("cause", "none")).strip().lower()
     why = str(obj.get("why", ""))[:300]
-    if unwired:
-        # Measured, so it overrides the Architect: code exists that the running program never reaches.
-        cause, why = "product", f"commands defined in code but unknown to the program: {', '.join(unwired)}. {why}"[:300]
+    if faults["title"]:
+        # Measured, so it overrides the Architect: the running program shows the entry point is broken.
+        cause, why = "product", f"{faults['title']}. {why}"[:300]
         if not [r for r in (obj.get("tasks") or []) if isinstance(r, dict) and r.get("title")]:
-            obj["tasks"] = [{"title": f"Wire {', '.join(unwired)} into the dispatcher that main calls",
-                             "description": wiring[:2500], "files_owned": wiring_files, "verify_cmd": "true"}]
+            obj["tasks"] = [{"title": faults["title"], "description": "", "files_owned": faults["files"], "verify_cmd": "true"}]
     log_event(root, "integration_check", {"n": n, "cause": cause, "why": why})
     append_progress(root, f"Integration check {n}: acceptance stopped improving. Cause: {cause}. {why}")
     print(f"[forge] integration check {n}: cause={cause} {why}", flush=True)
@@ -1731,10 +1794,9 @@ def integration_check(root: pathlib.Path, api_url: str, model: str, stack: dict,
                         "depends_on": [prev] if prev else [], "files_owned": r.get("files_owned") or [],
                         "verify_cmd": localize_cmd(r.get("verify_cmd") or "true", root), "depth": 0, "status": "pending",
                         "attempts": 0, "max_attempts": 3})
-            if unwired:
-                new[-1]["must_wire"] = unwired
-                new[-1]["description"] = (new[-1]["description"] + "\n\n" + wiring)[:4000]
             prev = tid
+        if new and faults["title"]:
+            apply_faults(new[0], faults)
         if new:
             # Run them next: everything still pending is built on top of a working entry point.
             at = next((i for i, t in enumerate(tasks) if t["status"] == "pending"), len(tasks))
@@ -1929,6 +1991,13 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                     else:
                         keep = sorted(set(load_gate(root).get("wired", "").split()) | set(task["must_wire"]))
                         save_gate_fields(root, wired=" ".join(keep))
+                if passed and task.get("must_serve"):
+                    miss = check_serves(root)
+                    if miss:
+                        passed, last_err = False, miss
+                        print(f"[forge] {task['id']} passed its verify but the server does not listen on $PORT.", flush=True)
+                    else:
+                        save_gate_fields(root, serves="yes")
                 if passed:
                     # The node passed its own verify. The project gate checks that it did not break the rest.
                     gate_ok, gate_out = run_gate(root, stack)
@@ -2005,8 +2074,8 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                     checks = state.get("integration_checks", 0)
                     # A command the tests call is unknown to the program although the code defines it: no need
                     # to wait for a stall, every later task would be built on code that never runs.
-                    unwired_now = [] if any(t.get("must_wire") and t["status"] == "pending" for t in tasks) \
-                        else wiring_report(root, ar.get("out", ""))[1]
+                    unwired_now = "" if any((t.get("must_wire") or t.get("must_serve")) and t["status"] == "pending"
+                                            for t in tasks) else product_faults(root, ar.get("out", ""))["title"]
                     if checks < MAX_INTEGRATION_CHECKS and (unwired_now or (any(t["status"] == "pending" for t in tasks)
                             and acceptance_stalled(hist, ar["total"], state.get("integration_at", 0)))):
                         state["integration_checks"] = checks + 1

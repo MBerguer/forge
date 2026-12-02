@@ -23,6 +23,16 @@ ACCEPT_DIR = "acceptance"
 HARNESS_NAME = "_forge_harness.py"
 FORGE_HOME = pathlib.Path(os.environ.get("FORGE_HOME", pathlib.Path.home() / ".local-forge"))
 
+def listen_ports(pgid: int) -> list[int]:
+    """TCP ports a process group listens on (lsof), empty when unknown. The harness carries its own copy."""
+    try:
+        out = subprocess.run(["lsof", "-nP", "-a", "-g", str(pgid), "-iTCP", "-sTCP:LISTEN", "-Fn"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return sorted({int(l.rsplit(":", 1)[1]) for l in out.splitlines() if l.startswith("n") and l.rsplit(":", 1)[-1].isdigit()})
+
+
 HARNESS = r'''"""
 Black-box acceptance harness, written by local-forge (do not edit: workers cannot own files in acceptance/).
 
@@ -71,6 +81,16 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
+def _listen_ports(pgid):
+    """TCP ports the app's process group listens on (lsof), empty when unknown."""
+    try:
+        out = subprocess.run(["lsof", "-nP", "-a", "-g", str(pgid), "-iTCP", "-sTCP:LISTEN", "-Fn"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return sorted({int(l.rsplit(":", 1)[1]) for l in out.splitlines() if l.startswith("n") and l.rsplit(":", 1)[-1].isdigit()})
+
+
 class App:
     def __init__(self):
         self.port = _free_port()
@@ -86,7 +106,7 @@ class App:
         env = {**os.environ, "PORT": str(self.port), "DATA_DIR": self.tmp, "DB_PATH": os.path.join(self.tmp, "app.db")}
         self.proc = subprocess.Popen(RUN_CMD, shell=True, cwd=str(ROOT), env=env, stdout=self.log.open("wb"),
                                      stderr=subprocess.STDOUT, start_new_session=True)
-        deadline = time.time() + timeout
+        deadline, look = time.time() + timeout, time.time() + 5
         while time.time() < deadline:
             if self.proc.poll() is not None:
                 raise RuntimeError(f"app exited with {self.proc.returncode} before listening:\n{self.tail()}")
@@ -95,6 +115,13 @@ class App:
                     return
             except OSError:
                 time.sleep(0.5)
+            if time.time() > look:
+                look = time.time() + 5
+                other = [p for p in _listen_ports(self.proc.pid) if p != self.port]
+                if other:   # it serves, on a port of its own choosing: waiting longer changes nothing
+                    self.stop()
+                    raise RuntimeError(f"NOT SERVING: the app listens on port {other[0]} while $PORT={self.port}. "
+                                       f"It must listen on the port in $PORT.\n{self.tail()}")
         self.stop()
         raise RuntimeError(f"app did not listen on $PORT={self.port} within {timeout}s:\n{self.tail()}")
 

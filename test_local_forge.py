@@ -519,6 +519,31 @@ _u = lf.unique_ids([{"id": "F1-T1", "depends_on": []}, {"id": "F1-T2", "depends_
                    [{"id": "F1-T1"}, {"id": "F1-T1r2"}])
 check("unique_ids: renames taken IDs and their deps", [x["id"] for x in _u] == ["F1-T1r3", "F1-T2"] and _u[1]["depends_on"] == ["F1-T1r3"])
 
+# Serving: a server that ignores $PORT
+SV = pathlib.Path(_tf.mkdtemp(prefix="forge-serve-"))
+import socket as _sock
+with _sock.socket() as _s:
+    _s.bind(("127.0.0.1", 0)); _fixed = _s.getsockname()[1]
+(SV / "server.py").write_text(
+    "import http.server, os, sys\n"
+    f"port = int(os.environ['PORT']) if 'good' in sys.argv else {_fixed}\n"
+    "http.server.HTTPServer(('127.0.0.1', port), http.server.BaseHTTPRequestHandler).serve_forever()\n")
+lf.save_gate_fields(SV, run_cmd="python3 server.py")
+_m = lf.check_serves(SV, timeout=30)
+check("check_serves: catches a fixed port", _m and f"listens on port {_fixed}" in _m and lf.diagnose_failure(_m) == "not_serving")
+_f = lf.product_faults(SV, f"$ python3 server.py\n-> {_m}")
+check("product_faults: server fault gets a task title and evidence", "listen on the port in $PORT" in _f["title"]
+      and "SERVER" in _f["report"] and "server.py" in _f["files"])
+_t = lf.apply_faults({"id": "F1-T1", "description": "x"}, _f)
+check("apply_faults: the task must prove it serves", _t.get("must_serve") and "NOT SERVING" in _t["description"])
+lf.save_gate_fields(SV, run_cmd="python3 server.py good")
+check("check_serves: passes a server on $PORT", lf.check_serves(SV, timeout=30) is None)
+lf.save_gate_fields(SV, serves="yes")
+check("gate: passes while the server listens on $PORT", lf.run_gate(SV, clean_stack)[0])
+lf.save_gate_fields(SV, run_cmd="python3 server.py")
+check("gate: fails when the server stops using $PORT", not lf.run_gate(SV, clean_stack)[0])
+check("not_serving: no split", "not_serving" in lf.NO_SPLIT)
+
 # MCP handshake and a status call
 mcp = subprocess.Popen([_sys.executable, str(HERE / "forge_mcp.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}},

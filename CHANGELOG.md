@@ -2,6 +2,12 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.3] - 2026-12-02
+
+### Fixed
+- A server that ignores `$PORT`. The acceptance harness now sees when the app listens on another port and fails at once with the port it found. Before, each test class waited 180 seconds. A real Go run read `PORT` and then listened on 8080.
+- Forge checks the server the way the tests start it. The probe, the fix plan and the integration check get "listens on port 8080 while $PORT=…" as evidence, and the fix task passes only when the real server answers on `$PORT`. From then on, the gate keeps it that way.
+
 ## [0.5.2] - 2026-12-02
 
 ### Fixed
