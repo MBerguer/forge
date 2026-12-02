@@ -486,6 +486,35 @@ check("setup --remove: undone, others kept", "local-forge" not in oc["mcp"] and 
       and "[mcp_servers.other]" in cx and not (FH / ".local" / "bin" / "local-forge").exists()
       and not (FH / ".config" / "opencode" / "commands" / "forge.md").exists())
 
+# Wiring: code that defines a command the running program never reaches
+import tempfile as _tf
+WR = pathlib.Path(_tf.mkdtemp(prefix="forge-wire-"))
+(WR / "main.py").write_text('import sys\nif __name__ == "__main__":\n    c = sys.argv[1]\n'
+                            '    if c in ("add", "list"):\n        print("ok")\n    else:\n'
+                            '        print(f"app: unknown command \\"{c}\\""); sys.exit(1)\n')
+(WR / "old").mkdir()
+(WR / "old" / "cli.py").write_text('CMDS = {"add": 1, "list": 2, "serve": 3}\n')
+dup = "def helper_function_one():\n    return compute_the_value(1)\ndef helper_function_two():\n    return compute_the_value(2)\n"
+(WR / "util.py").write_text(dup)
+(WR / "old" / "util.py").write_text(dup)
+lf.save_gate_fields(WR, cli_cmd="python3 main.py")
+probe = "$ python3 main.py add x\n-> exit 0: ok\n$ python3 main.py serve\n-> exit 1: app: unknown command \"serve\""
+rep, unw, files = lf.wiring_report(WR, probe)
+check("wiring: finds the unreachable command", unw == ["serve"] and "old/cli.py" in rep and "main.py" in files)
+check("wiring: shows the entry point", "Entry point main.py" in rep)
+check("wiring: flags twin files", "old/util.py and util.py" in rep)
+check("wiring: no report when all commands are known", lf.wiring_report(WR, "$ python3 main.py add\n-> exit 0: ok")[0] == "")
+miss = lf.check_wired(WR, ["serve"])
+check("check_wired: catches the unknown command", miss and miss.startswith("NOT WIRED") and lf.diagnose_failure(miss) == "unwired")
+check("check_wired: passes a wired command", lf.check_wired(WR, ["add", "list"]) is None)
+check("unwired: no split", "unwired" in lf.NO_SPLIT)
+check("unwired: argparse and click shapes", lf.unwired_commands("error: argument cmd: invalid choice: 'serve'") == ["serve"]
+      and lf.unwired_commands("Error: No such command 'serve'.") == ["serve"])
+lf.save_gate_fields(WR, wired="add serve")
+check("gate: a wired command that breaks fails the gate", not lf.run_gate(WR, clean_stack)[0])
+lf.save_gate_fields(WR, wired="add")
+check("gate: wired commands still known pass", lf.run_gate(WR, clean_stack)[0])
+
 # MCP handshake and a status call
 mcp = subprocess.Popen([_sys.executable, str(HERE / "forge_mcp.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}},

@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -219,7 +219,9 @@ SERVER_RULE = (
     "If the product is a server, run_cmd starts it in the foreground, listens on the port in $PORT, and keeps all its data "
     "under $DATA_DIR (database file at $DB_PATH when set). If the product is a CLI, cli_cmd runs it. Black-box acceptance "
     "tests use these commands, so CONTRACT.md documents every route, payload, and status code exactly. "
-    "No task creates or edits files under acceptance/: a separate QA role owns that folder."
+    "No task creates or edits files under acceptance/: a separate QA role owns that folder. "
+    "A CLI has exactly one command dispatcher, reached from main, and every subcommand is registered there. "
+    "A task that adds or wires a subcommand verifies it by running the real program with that subcommand."
 )
 
 
@@ -407,6 +409,9 @@ def run_gate(root: pathlib.Path, stack: dict, include_smoke: bool = False) -> tu
         fake = find_fake_pass(combined)
         if fake:
             return False, f"$ {cmd}\nexit 0, but the output shows a check that did not really run: '{fake}'\n" + combined[-800:]
+    miss = check_wired(root, load_gate(root).get("wired", "").split())
+    if miss:   # a command that was wired before is unknown again
+        return False, miss
     return True, ""
 
 
@@ -652,6 +657,7 @@ def is_weak_verify(vc: str) -> bool:
 # Ordered: the first matching class wins. Each class maps to a remedy in run_loop.
 FAILURE_CLASSES = [
     ("fake_pass", re.compile(r"did not really run")),
+    ("unwired", re.compile(r"NOT WIRED:|unknown (?:sub)?command|invalid choice: '|No such command", re.I)),
     ("timeout", re.compile(r"TIMEOUT: command exceeded")),
     ("gate", re.compile(r"PROJECT GATE FAILED")),
     ("missing_dependency", re.compile(
@@ -671,11 +677,14 @@ FAILURE_HINTS = {
     "interface_mismatch": "The code calls a name or shape that does not exist. Use the exact exports shown in the dependency code and CONTRACT.",
     "verify_broken": "The verify command itself is broken (syntax or bad path).",
     "logic": "The code runs but gives the wrong result. Split into smaller steps that isolate the wrong behavior.",
+    "unwired": "The program does not know a command that the code defines. The entry point never reaches that code, "
+               "often because two dispatchers exist and main calls the other one. Register the command in the dispatcher "
+               "that main really calls, and delete the unused dispatcher. Building is not proof: run the real program.",
     "stuck": "The same error came back after the code changed, so the code is not the cause. The verify command or "
              "the environment is wrong (bad path, wrong directory, wrong test name, missing setup). Fix the command.",
 }
 VERIFY_FAULTS = {"fake_pass", "timeout", "verify_broken", "stuck"}   # remedy: repair the verify_cmd
-NO_SPLIT = {"missing_dependency", "interface_mismatch", "gate", "stuck"}  # remedy: rewrite, skip the split
+NO_SPLIT = {"missing_dependency", "interface_mismatch", "gate", "stuck", "unwired"}  # remedy: rewrite, skip the split
 LLM_KINDS = ("logic", "verify_broken", "missing_dependency", "interface_mismatch")
 
 
@@ -1464,8 +1473,12 @@ def plan_fix_tasks(root: pathlib.Path, api_url: str, model: str, stack: dict, ac
     )
     user_prompt = (
         f"Shared Contract:\n{contract[:3000]}\n\nProject files:\n{files[:2500]}\n\n"
-        f"Acceptance output:\n{with_diagnosis(acceptance_out)[:3000]}\n\nReturn ONLY the JSON array."
+        f"Acceptance output:\n{with_diagnosis(acceptance_out)[:3000]}\n\n"
     )
+    wiring, unwired, wiring_files = wiring_report(root, acceptance_out + "\n" + probe_product(root))
+    if unwired:
+        user_prompt += f"{wiring}\n\nThis is the cause. The first task wires these commands into the dispatcher that main calls.\n\n"
+    user_prompt += "Return ONLY the JSON array."
     msg, _, _, dt = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}], max_tokens=4096)
     raw = extract_json_block(msg.get("content") or "")
     if isinstance(raw, dict):
@@ -1480,6 +1493,13 @@ def plan_fix_tasks(root: pathlib.Path, api_url: str, model: str, stack: dict, ac
             "attempts": 0, "max_attempts": 3,
         })
         prev = tid
+    if unwired:
+        if not fixes:
+            fixes.append({"id": f"F{round_num}-T1", "title": f"Wire {', '.join(unwired)} into the dispatcher that main calls",
+                          "description": "", "depends_on": [], "files_owned": wiring_files, "verify_cmd": "true",
+                          "depth": 0, "status": "pending", "attempts": 0, "max_attempts": 3})
+        fixes[0]["must_wire"] = unwired
+        fixes[0]["description"] = (fixes[0]["description"] + "\n\n" + wiring)[:4000]
     log_event(root, "fix_planned", {"round": round_num, "count": len(fixes), "dt_s": dt})
     append_progress(root, f"Acceptance fix round {round_num}: {len(fixes)} task(s) planned.")
     return fixes
@@ -1548,6 +1568,104 @@ def probe_product(root: pathlib.Path, limit: int = 6) -> str:
     return "\n".join(lines) or "(no run_cmd or cli_cmd)"
 
 
+UNKNOWN_CMD = re.compile(r"unknown (?:sub)?command:?\s*[\"'`]?([\w-]+)|invalid choice: '([\w-]+)'|No such command:?\s*[\"']?([\w-]+)", re.I)
+SRC_EXTS = {".go", ".py", ".js", ".mjs", ".cjs", ".ts", ".rs", ".rb", ".java", ".kt", ".cs", ".php"}
+SKIP_DIRS = {"acceptance", ".forge", ".git", "node_modules", "vendor", "target", "dist", "build", "__pycache__", ".venv", "venv"}
+MAIN_MARK = re.compile(r"^func main\(|^if __name__ == .__main__.|^fn main\(|static void main\(|^#!/usr/bin/env node", re.M)
+
+
+def unwired_commands(text: str) -> list[str]:
+    """Commands the running program says it does not know."""
+    out = []
+    for m in UNKNOWN_CMD.finditer(text or ""):
+        name = next(g for g in m.groups() if g)
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def _source_files(root: pathlib.Path):
+    for f in sorted(root.rglob("*")):
+        rel = f.relative_to(root)
+        if f.is_file() and f.suffix in SRC_EXTS and not (set(rel.parts[:-1]) & SKIP_DIRS) \
+                and not re.search(r"(_test\.go|^test_.*\.py|\.test\.[jt]s|\.spec\.[jt]s)$", f.name):
+            yield f, rel
+
+
+def wiring_report(root: pathlib.Path, probe: str) -> tuple[str, list[str], list[str]]:
+    """For each command the program calls unknown: where the code defines it, and where the program really starts.
+    Returns (report, commands that exist in code but are unreachable, files involved)."""
+    unknown = unwired_commands(probe)
+    if not unknown:
+        return "", [], []
+    files = list(_source_files(root))
+    texts = {rel: f.read_text(encoding="utf-8", errors="ignore") for f, rel in files}
+    entries = [rel for rel, t in texts.items() if MAIN_MARK.search(t)]
+    lines, defined, involved = [], [], set(map(str, entries))
+    for name in unknown:
+        hits = [str(rel) for rel, t in texts.items() if re.search(rf"[\"'`]{re.escape(name)}[\"'`]", t)]
+        if hits:
+            defined.append(name)
+            involved.update(hits)
+            lines.append(f"- `{name}`: the program says it is unknown, but the code defines it in {', '.join(hits)}. "
+                         "That code is never reached from the entry point.")
+        else:
+            lines.append(f"- `{name}`: the program says it is unknown and no source file defines it yet.")
+    # Files that name several commands are dispatchers. More than one means main uses only one of them.
+    cli, known = load_gate(root).get("cli_cmd", ""), set()
+    for line in (probe or "").splitlines():
+        if cli and line.startswith(f"$ {cli} "):
+            rest = line[len(cli) + 3:].split()
+            if rest and re.match(r"^[a-z][\w-]*$", rest[0]):
+                known.add(rest[0])
+    names = known | set(unknown)
+    need = max(2, (len(names) + 1) // 2)   # a dispatcher names most top-level commands, a subcommand file a few
+    dispatchers = [str(rel) for rel, t in texts.items()
+                   if sum(1 for n in names if re.search(rf"[\"'`]{re.escape(n)}[\"'`]", t)) >= need]
+    if len(dispatchers) > 1:
+        involved.update(dispatchers)
+        lines.append(f"- Several files dispatch commands: {', '.join(dispatchers)}. Keep ONE dispatcher, the one main calls, "
+                     "register every command there, and delete the other.")
+    by_name: dict[str, list[str]] = {}
+    for rel in texts:
+        by_name.setdefault(rel.name, []).append(str(rel))
+    def similar(a: str, b: str) -> bool:
+        la = {l.strip() for l in texts[pathlib.Path(a)].splitlines() if len(l.strip()) > 12}
+        lb = {l.strip() for l in texts[pathlib.Path(b)].splitlines() if len(l.strip()) > 12}
+        return bool(la and lb) and len(la & lb) / min(len(la), len(lb)) >= 0.5
+    twins = [v for k, v in by_name.items() if len(v) == 2 and similar(*v)
+             and k not in ("__init__.py", "index.js", "index.ts", "mod.rs")]
+    if twins:
+        involved.update(x for v in twins for x in v)
+        lines.append("- These files exist twice, so a fix can land in the copy that never runs: "
+                     + "; ".join(" and ".join(v) for v in twins) + ". Keep the copy that main uses and delete the other.")
+    for rel in entries[:2]:
+        lines.append(f"\nEntry point {rel}:\n" + texts[rel][:1500])
+    return "WIRING (checked by running the real program):\n" + "\n".join(lines), defined, sorted(involved)
+
+
+def check_wired(root: pathlib.Path, commands: list[str], timeout: int = 60) -> str | None:
+    """Runs the real program with each command. None when every one is known to it, else the evidence."""
+    cli = load_gate(root).get("cli_cmd", "")
+    if not cli or not commands:
+        return None
+    for name in commands:
+        d = tempfile.mkdtemp(prefix="forge-wired-")
+        # The bare command: some programs exit early on --help before they dispatch at all.
+        proc = subprocess.Popen(f"DATA_DIR={d} DB_PATH={d}/app.db PORT=0 {cli} {name} </dev/null", shell=True, cwd=str(root),
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:   # it kept running, so the command exists (a server started)
+            os.killpg(proc.pid, 9)
+            out, _ = proc.communicate()
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        if name in unwired_commands(out):
+            return f"NOT WIRED: `{cli} {name}` says the command is unknown:\n{(out or '').strip()[:600]}"
+    return None
+
+
 def integration_check(root: pathlib.Path, api_url: str, model: str, stack: dict, state: dict, acc_out: str, n: int) -> str:
     """Tasks keep passing their own tests while the black-box tests stay flat. The Architect finds the cause the
     remaining tasks will not fix (a feature never wired into the entry point, wrong data dir, bad tests) and plans
@@ -1556,6 +1674,8 @@ def integration_check(root: pathlib.Path, api_url: str, model: str, stack: dict,
     contract = (forge_dir(root) / "CONTRACT.md").read_text(encoding="utf-8")
     done = [t["title"] for t in tasks if t["status"] == "done"][-15:]
     pending = [t["title"] for t in tasks if t["status"] == "pending"]
+    probe = probe_product(root)
+    wiring, unwired, wiring_files = wiring_report(root, probe)
     sys_prompt = (
         "You are the Architect. Many tasks passed their own tests, but the black-box acceptance tests did not improve. "
         "Find the cause that the PENDING tasks will not fix. Typical causes: features built but never wired into the "
@@ -1569,12 +1689,19 @@ def integration_check(root: pathlib.Path, api_url: str, model: str, stack: dict,
     user = (f"Shared Contract:\n{contract[:3000]}\n\nProject files:\n{chr(10).join(list_project_files(root))[:2000]}\n\n"
             f"Done tasks:\n- " + "\n- ".join(done) + "\n\nPending tasks:\n- " + ("\n- ".join(pending) or "(none)")
             + f"\n\nFailing acceptance tests:\n{failing_summary(acc_out)}\n\n"
-            f"What the real product says when run like the tests run it (ground truth):\n{probe_product(root)}\n\n"
-            "Return ONLY the JSON object.")
+            f"What the real product says when run like the tests run it (ground truth):\n{probe}\n\n"
+            + (f"{wiring}\n\nThis is the cause. Plan the wiring fix first: edit the dispatcher that main calls.\n\n" if unwired else "")
+            + "Return ONLY the JSON object.")
     msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}], max_tokens=12000)
     obj = _parse_json_obj(msg.get("content") or "")
     cause = str(obj.get("cause", "none")).strip().lower()
     why = str(obj.get("why", ""))[:300]
+    if unwired:
+        # Measured, so it overrides the Architect: code exists that the running program never reaches.
+        cause, why = "product", f"commands defined in code but unknown to the program: {', '.join(unwired)}. {why}"[:300]
+        if not [r for r in (obj.get("tasks") or []) if isinstance(r, dict) and r.get("title")]:
+            obj["tasks"] = [{"title": f"Wire {', '.join(unwired)} into the dispatcher that main calls",
+                             "description": wiring[:2500], "files_owned": wiring_files, "verify_cmd": "true"}]
     log_event(root, "integration_check", {"n": n, "cause": cause, "why": why})
     append_progress(root, f"Integration check {n}: acceptance stopped improving. Cause: {cause}. {why}")
     print(f"[forge] integration check {n}: cause={cause} {why}", flush=True)
@@ -1588,6 +1715,9 @@ def integration_check(root: pathlib.Path, api_url: str, model: str, stack: dict,
                         "depends_on": [prev] if prev else [], "files_owned": r.get("files_owned") or [],
                         "verify_cmd": localize_cmd(r.get("verify_cmd") or "true", root), "depth": 0, "status": "pending",
                         "attempts": 0, "max_attempts": 3})
+            if unwired:
+                new[-1]["must_wire"] = unwired
+                new[-1]["description"] = (new[-1]["description"] + "\n\n" + wiring)[:4000]
             prev = tid
         if new:
             # Run them next: everything still pending is built on top of a working entry point.
@@ -1774,6 +1904,15 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 save_tasks(root, state)
                 passed, last_err = execute_worker_node(root, api_url, worker_model, task, prior_error=last_err,
                                                        dep_context=dependency_context(root, tasks, task), lessons=lessons)
+                if passed and task.get("must_wire"):
+                    # Compiling is not proof of wiring: the real program must know every command.
+                    miss = check_wired(root, task["must_wire"])
+                    if miss:
+                        passed, last_err = False, miss
+                        print(f"[forge] {task['id']} passed its verify but a command is still not wired.", flush=True)
+                    else:
+                        keep = sorted(set(load_gate(root).get("wired", "").split()) | set(task["must_wire"]))
+                        save_gate_fields(root, wired=" ".join(keep))
                 if passed:
                     # The node passed its own verify. The project gate checks that it did not break the rest.
                     gate_ok, gate_out = run_gate(root, stack)
@@ -1848,8 +1987,12 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                     hist = state.setdefault("acc_hist", [])
                     hist.append(ar["passed"])
                     checks = state.get("integration_checks", 0)
-                    if (checks < MAX_INTEGRATION_CHECKS and any(t["status"] == "pending" for t in tasks)
-                            and acceptance_stalled(hist, ar["total"], state.get("integration_at", 0))):
+                    # A command the tests call is unknown to the program although the code defines it: no need
+                    # to wait for a stall, every later task would be built on code that never runs.
+                    unwired_now = [] if any(t.get("must_wire") and t["status"] == "pending" for t in tasks) \
+                        else wiring_report(root, ar.get("out", ""))[1]
+                    if checks < MAX_INTEGRATION_CHECKS and (unwired_now or (any(t["status"] == "pending" for t in tasks)
+                            and acceptance_stalled(hist, ar["total"], state.get("integration_at", 0)))):
                         state["integration_checks"] = checks + 1
                         state["integration_at"] = len(hist)
                         try:

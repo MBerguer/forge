@@ -462,6 +462,12 @@ def cmd_resume(args) -> int:
     if pid_alive(sup.get("pid")):
         print(f"{project.name} is already running.")
         return 0
+    if sup.get("state") == "finished" and sup.get("last_exit") not in (None, 0):
+        # A resume after a failed finish is a fresh try: acceptance gets its fix rounds and checks back.
+        lf = _lf()
+        state = lf.load_tasks(project)
+        state.update({"fix_round": 0, "integration_checks": 0, "integration_at": len(state.get("acc_hist", []))})
+        lf.save_tasks(project, state)
     auto = read_json(project / ".forge" / "auto.json", {})
     hours = max(0.5, (sup.get("deadline_ts", 0) - time.time()) / 3600) if sup.get("deadline_ts") else auto.get("hours", DEFAULT_HOURS)
     if not pid_alive(sup.get("dash_pid")):

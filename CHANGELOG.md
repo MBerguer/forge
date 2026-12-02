@@ -2,6 +2,15 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.1] - 2026-12-02
+
+### Fixed
+- Commands that exist in the code but never run. When the program says a command is unknown, forge searches the code for it. If the code defines it, forge shows the Architect where it is defined and where `main` really goes. It also flags a second command dispatcher and files that exist twice. A real Go run built `serve` in a dispatcher that `main` never called, and every fix landed in that same dead file.
+- A task that wires a command now has to prove it. After its check passes, forge runs the real program with that command. The task fails if the program still says the command is unknown. Building the code is not enough.
+- Once a command is wired, every later task keeps it wired. The project gate runs the program with it after each task.
+- This check runs as soon as the acceptance output shows such a command. Forge no longer waits for 4 tasks with no gain.
+- A resume after a failed finish gives acceptance its fix rounds and integration checks back.
+
 ## [0.5.0] - 2026-12-02
 
 ### Added
