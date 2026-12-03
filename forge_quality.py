@@ -276,8 +276,68 @@ def parse_unittest(out: str) -> dict:
     return {"total": total, "passed": max(0, total - bad), "import_error": False}
 
 
+BASELINE = ".forge/acceptance_baseline.json"
+
+
+def test_names(text: str) -> set[str]:
+    return set(re.findall(r"^\s*def (test_\w+)", text, re.M))
+
+
+def assert_count(text: str) -> int:
+    return len(re.findall(r"\bself\.assert\w*\(|^\s*assert\b|\bself\.fail\(", text, re.M))
+
+
+def save_baseline(root: pathlib.Path) -> int:
+    """Record the acceptance suite forge wrote. Only forge's QA steps call this; nothing else may change the suite."""
+    files = {str(f.relative_to(root)): f.read_text(encoding="utf-8") for f in acceptance_files(root)}
+    p = root / BASELINE
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(files, ensure_ascii=False, indent=1), encoding="utf-8")
+    return sum(len(test_names(t)) for t in files.values())
+
+
+def load_baseline(root: pathlib.Path) -> dict:
+    try:
+        return json.loads((root / BASELINE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def weakens(old: str, new: str) -> str | None:
+    """Why a revised test file is weaker than the old one, or None. A revision may fix a test; it may never drop one."""
+    gone = sorted(test_names(old) - test_names(new))
+    if gone:
+        return f"removes tests: {', '.join(gone)}"
+    if assert_count(new) < assert_count(old):
+        return f"has fewer assertions ({assert_count(new)} < {assert_count(old)})"
+    return None
+
+
+def guard_acceptance(root: pathlib.Path) -> list[str]:
+    """Put back any acceptance file that lost tests or assertions, and remove test files forge did not write.
+    The suite is the measure of done, so nobody but forge's QA step may shrink it."""
+    base = load_baseline(root)
+    if not base:
+        return []
+    fixed = []
+    for rel, text in base.items():
+        p = root / rel
+        cur = p.read_text(encoding="utf-8") if p.exists() else ""
+        if not cur or weakens(text, cur):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+            fixed.append(rel)
+    for f in acceptance_files(root):
+        rel = str(f.relative_to(root))
+        if rel not in base:
+            f.unlink()
+            fixed.append(rel)
+    return fixed
+
+
 def run_acceptance(root: pathlib.Path, timeout: int = 1200) -> dict:
     """Run every acceptance test. ok is False when any test fails, errors, skips, or does not load."""
+    restored = guard_acceptance(root)
     files = acceptance_files(root)
     if not files:
         return {"ok": True, "present": False, "passed": 0, "total": 0, "out": ""}
@@ -297,7 +357,7 @@ def run_acceptance(root: pathlib.Path, timeout: int = 1200) -> dict:
     if declared > r["total"]:  # tests that never ran (app did not start, import error) count as failed
         r["total"] = declared
     ok = p.returncode == 0 and r["total"] > 0 and r["passed"] == r["total"]
-    return {"ok": ok, "present": True, "passed": r["passed"], "total": r["total"],
+    return {"ok": ok, "present": True, "passed": r["passed"], "total": r["total"], "restored": restored,
             "import_error": r["import_error"], "out": (out or "")[-20000:]}
 
 

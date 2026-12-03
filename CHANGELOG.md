@@ -2,6 +2,12 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.8] - 2026-12-03
+
+### Fixed
+- The acceptance suite can only grow or be corrected. Forge saves every test it writes. Before each acceptance run, a file that lost a test or an assertion is put back, and a test file that forge did not write is removed. A QA correction that drops a test or an assertion is refused. On a real Rust run, a correction cut 8 tests down to 2 `--help` checks, and the run was marked accepted.
+- QA covers every feature in the idea. It first lists the feature areas (up to 8), then writes one test file per area. QA now reads the whole idea. Before, it wrote one file in one answer, and long ideas were cut at 4,000 characters. On the same run, all 8 tests were about dealership setup, out of 15 features.
+
 ## [0.5.7] - 2026-12-03
 
 ### Fixed

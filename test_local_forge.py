@@ -418,7 +418,7 @@ PL = pathlib.Path(tempfile.mkdtemp())
 plan_v = {"spec_md": "# S", "contract_md": "GET /api/items", "run_cmd": "python3 app.py", "cli_cmd": "", "smoke_cmd": "",
           "tasks": [{"id": "T1", "title": "server", "description": "d", "depends_on": [], "files_owned": ["app.py", "tests/test_app.py"],
                      "verify_cmd": "python3 -m pytest -q tests/test_app.py", "complexity": 9}]}
-calls2 = {"plan": 0, "review": 0, "qa": 0, "split": 0}
+calls2 = {"plan": 0, "review": 0, "qa": 0, "split": 0, "areas": 0}
 bad_qa = {"files": [{"path": "acceptance/test_api.py", "content": "def broken(:\n"}]}
 good_qa = {"files": [{"path": "acceptance/test_api.py", "content": "from _forge_harness import AppTest\nclass A(AppTest):\n    def test_list(self):\n        s, b = self.app.get('/api/items')\n        self.assertEqual(s, 200)\n"}]}
 def roles(api_url, model, messages, tools=None, max_tokens=0, retries=0):
@@ -426,6 +426,9 @@ def roles(api_url, model, messages, tools=None, max_tokens=0, retries=0):
     if "strict reviewer" in sysm:
         calls2["review"] += 1
         return {"content": _json.dumps({"issues": ["The idea asks for search and no task builds it."] if calls2["review"] == 1 else []})}, "stop", {}, 0.0
+    if "QA lead" in sysm:
+        calls2["areas"] += 1
+        return {"content": _json.dumps({"areas": [{"name": "items", "features": "list items"}, {"name": "search", "features": "search items"}]})}, "stop", {}, 0.0
     if "QA engineer" in sysm:
         calls2["qa"] += 1
         return {"content": _json.dumps(bad_qa if calls2["qa"] == 1 else good_qa)}, "stop", {}, 0.0
@@ -439,7 +442,25 @@ lf.call_llm = roles
 lf.run_plan(PL, "x", "m", "# Items\nA list of items with search.", stack_override="python")
 evs2 = [_json.loads(l) for l in (PL / ".forge" / "events.jsonl").read_text().splitlines()]
 check("plan review: sent back once, accepted on the second try", calls2["plan"] == 2 and [e["issues"] for e in evs2 if e["event"] == "spec_reviewed"] == [1, 0])
-check("QA: retried a broken file, wrote a valid test", calls2["qa"] == 2 and (PL / "acceptance" / "test_api.py").exists() and (PL / "acceptance" / "_forge_harness.py").exists())
+check("QA: one file per area, retried a broken file", calls2["areas"] == 1 and calls2["qa"] == 3
+      and (PL / "acceptance" / "test_items.py").exists() and (PL / "acceptance" / "test_search.py").exists()
+      and (PL / "acceptance" / "_forge_harness.py").exists())
+check("QA: baseline saved with every test", set(fq.load_baseline(PL)) == {"acceptance/test_items.py", "acceptance/test_search.py"})
+# nobody but QA may shrink the suite: a file that lost a test comes back, a stray test file goes away
+(PL / "acceptance" / "test_items.py").write_text("import unittest\nclass A(unittest.TestCase):\n    def test_help(self):\n        pass\n")
+(PL / "acceptance" / "test_extra.py").write_text("import unittest\nclass B(unittest.TestCase):\n    def test_x(self):\n        pass\n")
+restored = fq.guard_acceptance(PL)
+check("guard: shrunk file restored, stray file removed", sorted(restored) == ["acceptance/test_extra.py", "acceptance/test_items.py"]
+      and "test_list" in (PL / "acceptance" / "test_items.py").read_text() and not (PL / "acceptance" / "test_extra.py").exists())
+old_t = "class A:\n    def test_a(self):\n        self.assertEqual(1, 1)\n    def test_b(self):\n        self.assertTrue(1)\n"
+check("weakens: dropped test", "test_b" in (fq.weakens(old_t, "class A:\n    def test_a(self):\n        self.assertEqual(1, 1)\n") or ""))
+check("weakens: fewer assertions", "fewer" in (fq.weakens(old_t, "class A:\n    def test_a(self):\n        pass\n    def test_b(self):\n        self.assertTrue(1)\n") or ""))
+check("weakens: corrected body is fine", fq.weakens(old_t, old_t.replace("1, 1", "2, 2")) is None)
+# QA review cannot drop tests: the revision is refused and the file stays
+lf.call_llm = lambda *a, **k: ({"content": _json.dumps({"files": [{"path": "acceptance/test_items.py", "content":
+    "from _forge_harness import AppTest\nclass A(AppTest):\n    def test_other(self):\n        self.assertTrue(True)\n"}]})}, "stop", {}, 0.0)
+check("review: weakening revision refused", lf.review_acceptance_tests(PL, "x", "m", "FAIL") == 0
+      and "test_list" in (PL / "acceptance" / "test_items.py").read_text())
 check("gate.json keeps run_cmd", lf.load_gate(PL).get("run_cmd") == "python3 app.py")
 check("plan keeps complexity", lf.load_tasks(PL)["tasks"][0]["complexity"] == 9)
 # proactive split: run_loop splits the complexity-9 task before any worker turn

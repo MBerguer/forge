@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.7"
+__version__ = "0.5.8"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -1155,18 +1155,72 @@ def write_acceptance_tests(root: pathlib.Path, api_url: str, model: str, stack: 
     fq.install_harness(root)
     spec = (forge_dir(root) / "SPEC.md").read_text(encoding="utf-8")
     contract = (forge_dir(root) / "CONTRACT.md").read_text(encoding="utf-8")
+    ctx = (f"IDEA:\n{idea_text[:9000]}\n\nSPEC:\n{spec[:6000]}\n\nCONTRACT:\n{contract[:8000]}\n\n"
+           f"run_cmd: {gate.get('run_cmd') or '(none)'} | cli_cmd: {gate.get('cli_cmd') or '(none)'}")
+    areas = acceptance_areas(api_url, model, ctx)
+    good: list[dict] = []
+    for area in areas:
+        f = write_area_tests(api_url, model, ctx, area, gate, [g["path"] for g in good])
+        if f:
+            good.append(f)
+    if not good:  # the area plan failed: one call for the whole product, the way it worked before
+        f = write_area_tests(api_url, model, ctx, {"name": "product", "features": "every feature in the IDEA"}, gate, [])
+        good = [f] if f else []
+    for f in good:
+        (root / f["path"]).write_text(f["content"], encoding="utf-8")
+    n_tests = sum(f["content"].count("def test_") for f in good)
+    fq.save_baseline(root)
+    log_event(root, "acceptance_written", {"files": len(good), "tests": n_tests, "areas": [a["name"] for a in areas]})
+    append_progress(root, f"QA wrote {n_tests} acceptance tests in {len(good)} file(s), one per feature area.")
+    git_commit_all(root, f"forge(qa): {n_tests} black-box acceptance tests")
+    print(f"[forge:qa] {n_tests} acceptance tests in {len(good)} file(s)", flush=True)
+    return n_tests
+
+
+MAX_AREAS = 8
+
+
+def acceptance_areas(api_url: str, model: str, ctx: str) -> list[dict]:
+    """Split the product into feature areas, so every feature in the idea gets tests and no single answer must hold them all."""
+    sys_prompt = (
+        "You are a QA lead. List the feature areas of this product so that together they cover EVERY feature in the IDEA. "
+        f"Use 2 to {MAX_AREAS} areas. Each area has a snake_case name and the concrete behaviors to test "
+        "(routes, CLI commands, rules, edge cases).\n"
+        'Output ONLY JSON: {"areas": [{"name": "leads", "features": "..."}]}'
+    )
+    for _ in range(2):
+        msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt},
+                                                 {"role": "user", "content": ctx + "\n\nReturn ONLY the JSON object."}], max_tokens=6000)
+        obj = _parse_json_obj(msg.get("content") or "")
+        out, seen = [], set()
+        for a in (obj.get("areas") or []) if isinstance(obj, dict) else []:
+            if not isinstance(a, dict):
+                continue
+            name = re.sub(r"[^a-z0-9_]+", "_", str(a.get("name", "")).lower()).strip("_")[:40]
+            if name and name not in seen and a.get("features"):
+                seen.add(name)
+                out.append({"name": name, "features": str(a["features"])[:1500]})
+        if len(out) >= 2:
+            return out[:MAX_AREAS]
+    return []
+
+
+def write_area_tests(api_url: str, model: str, ctx: str, area: dict, gate: dict, done: list[str]) -> dict | None:
+    """One acceptance file for one feature area, checked by _check_test_file, up to 3 tries."""
+    path = f"acceptance/test_{area['name']}.py"
     sys_prompt = (
         "You are a QA engineer. Write black-box acceptance tests for a product that does not exist yet.\n"
         "Python 3 standard library only (unittest). Talk to the product only through the harness below: HTTP or CLI.\n"
-        "Rules: test the behavior the user cares about, one feature per test; cover every feature in the idea; "
-        "follow CONTRACT exactly (routes, payloads, status codes); create the data each test needs; never import the "
-        "product's code; never skip; 8 to 20 tests in 1 to 4 files named acceptance/test_<area>.py.\n"
+        "Rules: test the behavior the user cares about, one behavior per test; follow CONTRACT exactly (routes, payloads, "
+        "status codes, CLI commands); create the data each test needs; never import the product's code; never skip; "
+        f"3 to 8 tests, all in ONE file named {path}. Test only this area: {area['name']}.\n"
         f"{HARNESS_API}\n"
-        'Output ONLY JSON: {"files": [{"path": "acceptance/test_x.py", "content": "..."}]}'
+        f'Output ONLY JSON: {{"files": [{{"path": "{path}", "content": "..."}}]}}'
     )
-    user = (f"IDEA:\n{idea_text[:4000]}\n\nSPEC:\n{spec[:3500]}\n\nCONTRACT:\n{contract[:5000]}\n\n"
-            f"run_cmd: {gate.get('run_cmd') or '(none)'} | cli_cmd: {gate.get('cli_cmd') or '(none)'}\n\nReturn ONLY the JSON object.")
-    errors, files = [], []
+    user = (f"{ctx}\n\nAREA {area['name']}: {area['features']}\n"
+            + (f"Other areas already have their own files: {', '.join(done)}.\n" if done else "")
+            + "Return ONLY the JSON object.")
+    errors: list[str] = []
     for _ in range(3):
         prompt = user + ("\n\nFix these problems:\n- " + "\n- ".join(errors) if errors else "")
         msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": prompt}], max_tokens=12000)
@@ -1174,18 +1228,22 @@ def write_acceptance_tests(root: pathlib.Path, api_url: str, model: str, stack: 
             files = _qa_files(extract_json_block(msg.get("content") or ""))
         except Exception:
             files = []
-        errors = [e for f in files[:4] if (e := _check_test_file(f["path"], f["content"], gate))] or ([] if files else ["Return at least one test file."])
-        if not errors:
-            break
-    good = [f for f in files[:4] if not _check_test_file(f["path"], f["content"], gate)]
-    for f in good:
-        (root / f["path"]).write_text(f["content"], encoding="utf-8")
-    n_tests = sum(f["content"].count("def test_") for f in good)
-    log_event(root, "acceptance_written", {"files": len(good), "tests": n_tests})
-    append_progress(root, f"QA wrote {n_tests} acceptance tests in {len(good)} file(s).")
-    git_commit_all(root, f"forge(qa): {n_tests} black-box acceptance tests")
-    print(f"[forge:qa] {n_tests} acceptance tests in {len(good)} file(s)", flush=True)
-    return n_tests
+        if not files:
+            errors = ["Return exactly one test file."]
+            continue
+        f = {"path": path, "content": files[0]["content"]}
+        err = _check_test_file(f["path"], f["content"], gate)
+        if not err:
+            return f
+        errors = [err]
+    return None
+
+
+def note_restored(root: pathlib.Path, ar: dict) -> None:
+    if ar.get("restored"):
+        log_event(root, "acceptance_restored", {"files": ar["restored"]})
+        append_progress(root, f"Acceptance files changed outside QA were put back: {', '.join(ar['restored'])}")
+        print(f"[forge] restored acceptance files: {', '.join(ar['restored'])}", flush=True)
 
 
 def review_acceptance_tests(root: pathlib.Path, api_url: str, model: str, failing_out: str) -> int:
@@ -1195,7 +1253,7 @@ def review_acceptance_tests(root: pathlib.Path, api_url: str, model: str, failin
     sys_prompt = (
         "You are the QA engineer who wrote these acceptance tests. They still fail after fix rounds.\n"
         "Decide for each failing test: if it contradicts CONTRACT (wrong route, payload, status code), correct the test. "
-        "If it matches CONTRACT, keep it: the product is wrong, not the test. Never weaken a correct test, never skip.\n"
+        "If it matches CONTRACT, keep it: the product is wrong, not the test. Never weaken a correct test, never skip. Keep every test method and its name; change only the body.\n"
         f"{HARNESS_API}\n"
         'Output ONLY JSON: {"files": [only the files you changed, full content], "notes": "one line"}'
     )
@@ -1203,11 +1261,20 @@ def review_acceptance_tests(root: pathlib.Path, api_url: str, model: str, failin
     msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}], max_tokens=12000)
     obj = extract_json_block(msg.get("content") or "")
     changed = 0
+    base = fq.load_baseline(root)
     for f in _qa_files(obj):
-        if (root / f["path"]).exists() and not _check_test_file(f["path"], f["content"], load_gate(root)):
-            (root / f["path"]).write_text(f["content"], encoding="utf-8")
-            changed += 1
+        old_text = base.get(f["path"]) or ((root / f["path"]).read_text(encoding="utf-8") if (root / f["path"]).exists() else "")
+        if not old_text or _check_test_file(f["path"], f["content"], load_gate(root)):
+            continue
+        why = fq.weakens(old_text, f["content"])
+        if why:  # a revision may correct a test, never drop one: the suite is the measure of done
+            log_event(root, "acceptance_revision_refused", {"path": f["path"], "why": why})
+            print(f"[forge:qa] refused revision of {f['path']}: it {why}", flush=True)
+            continue
+        (root / f["path"]).write_text(f["content"], encoding="utf-8")
+        changed += 1
     if changed:
+        fq.save_baseline(root)
         log_event(root, "acceptance_tests_revised", {"files": changed, "notes": str((obj or {}).get("notes", ""))[:200] if isinstance(obj, dict) else ""})
         append_progress(root, f"QA corrected {changed} acceptance test file(s) that contradicted the contract.")
         git_commit_all(root, f"forge(qa): correct {changed} acceptance test file(s)")
@@ -1973,6 +2040,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 acc_ok, acc_out = run_gate(root, stack, include_smoke=True)
                 if acc_ok and fq.acceptance_files(root):
                     ar = fq.run_acceptance(root)
+                    note_restored(root, ar)
                     log_event(root, "acceptance_progress", {"id": "final", "passed": ar["passed"], "total": ar["total"]})
                     if not ar["ok"]:
                         acc_ok = False
@@ -2156,6 +2224,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 if fq.acceptance_files(root):
                     # Progress the user can trust: how many black-box tests the product passes now.
                     ar = fq.run_acceptance(root)
+                    note_restored(root, ar)
                     log_event(root, "acceptance_progress", {"id": task["id"], "passed": ar["passed"], "total": ar["total"]})
                     print(f"[forge] acceptance tests after {task['id']}: {ar['passed']}/{ar['total']}", flush=True)
                     hist = state.setdefault("acc_hist", [])
