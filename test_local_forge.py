@@ -659,6 +659,29 @@ check("rust orphans: undeclared files found", lf.rust_orphans(RO) == ["src/db.rs
 (RO / "src" / "main.rs").write_text("mod server;\npub mod models;\nmod db;\nfn main() {}\n")
 check("rust orphans: none once declared", lf.rust_orphans(RO) == [])
 check("split keeps raise_above on the last child", child[-1].get("raise_above") == 3 and "raise_above" not in child[0])
+
+def test_bin_env_finds_built_programs():
+    import tempfile, subprocess
+    d = pathlib.Path(tempfile.mkdtemp())
+    (d / "target" / "debug").mkdir(parents=True)
+    exe = d / "target" / "debug" / "myprog"
+    exe.write_text("#!/bin/sh\necho built-ok\n"); exe.chmod(0o755)
+    rc, out, _ = lf.run_sh("myprog", d)
+    assert rc == 0 and "built-ok" in out, out
+    assert "target/debug" in fq.bin_env(d)["PATH"].split(":")[0]
+    assert "os.environ[\"PATH\"]" in fq.HARNESS
+    return True
+results.append(("bin_env_finds_built_programs", test_bin_env_finds_built_programs()))
+
+
+def test_check_serves_expands_port():
+    import tempfile, json
+    d = pathlib.Path(tempfile.mkdtemp()); (d / ".forge").mkdir()
+    (d / ".forge" / "gate.json").write_text(json.dumps({"run_cmd": "python3 -m http.server --bind 127.0.0.1 $PORT"}))
+    assert lf.check_serves(d, timeout=20) is None
+    return True
+results.append(("check_serves expands $PORT in run_cmd", test_check_serves_expands_port()))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

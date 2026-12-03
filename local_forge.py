@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.10"
+__version__ = "0.5.11"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -528,7 +528,7 @@ def append_progress(root: pathlib.Path, line: str):
 def run_sh(cmd: str, cwd: pathlib.Path, timeout: int = 120):
     """Run a shell command in its own process group. On timeout, kill the whole group so
     servers started by a verify command do not keep ports bound for the next node."""
-    proc = subprocess.Popen(cmd, shell=True, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    proc = subprocess.Popen(cmd, shell=True, cwd=str(cwd), env=fq.bin_env(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, start_new_session=True)
     try:
         out, err = proc.communicate(timeout=timeout)
@@ -1982,7 +1982,7 @@ def check_wired(root: pathlib.Path, commands: list[str], timeout: int = 60) -> s
     for name in commands:
         d = tempfile.mkdtemp(prefix="forge-wired-")
         # The bare command: some programs exit early on --help before they dispatch at all.
-        proc = subprocess.Popen(f"DATA_DIR={d} DB_PATH={d}/app.db PORT=0 {cli} {name} </dev/null", shell=True, cwd=str(root),
+        proc = subprocess.Popen(f"{cli} {name} </dev/null", shell=True, cwd=str(root), env={**fq.bin_env(root), "PORT": "0", "DATA_DIR": d, "DB_PATH": f"{d}/app.db"},
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
         try:
             out, _ = proc.communicate(timeout=timeout)
@@ -2006,7 +2006,8 @@ def check_serves(root: pathlib.Path, timeout: int = 90) -> str | None:
         sk.bind(("127.0.0.1", 0))
         port = sk.getsockname()[1]
     log = pathlib.Path(d) / "out.log"
-    proc = subprocess.Popen(f"PORT={port} DATA_DIR={d} DB_PATH={d}/app.db {run}", shell=True, cwd=str(root),
+    # In env: an inline PORT=... prefix is set after the shell expands $PORT in run_cmd, so $PORT would be empty.
+    proc = subprocess.Popen(run, shell=True, cwd=str(root), env={**fq.bin_env(root), "PORT": str(port), "DATA_DIR": d, "DB_PATH": f"{d}/app.db"},
                             stdout=log.open("wb"), stderr=subprocess.STDOUT, start_new_session=True)
     out = lambda: log.read_text(encoding="utf-8", errors="ignore").strip()[-600:]
     msg, end, look = None, time.time() + timeout, time.time() + 5

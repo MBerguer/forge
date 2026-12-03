@@ -33,6 +33,19 @@ def listen_ports(pgid: int) -> list[int]:
     return sorted({int(l.rsplit(":", 1)[1]) for l in out.splitlines() if l.startswith("n") and l.rsplit(":", 1)[-1].isdigit()})
 
 
+
+# Where each stack puts the programs it builds. run_cmd and cli_cmd name the program ("dealerline serve"),
+# so these go first on PATH wherever forge or the harness runs a command: a built binary is found without install.
+BIN_DIRS = ["target/debug", "target/release", "bin", "node_modules/.bin", ".venv/bin"]
+
+
+def bin_env(root: pathlib.Path, env: dict | None = None) -> dict:
+    env = dict(os.environ if env is None else env)
+    extra = [str(pathlib.Path(root).resolve() / d) for d in BIN_DIRS]
+    env["PATH"] = os.pathsep.join(extra + [env.get("PATH", "")])
+    return env
+
+
 HARNESS = r'''"""
 Black-box acceptance harness, written by local-forge (do not edit: workers cannot own files in acceptance/).
 
@@ -50,6 +63,8 @@ Tests reach the app only from the outside:
 import json, os, pathlib, shlex, socket, subprocess, tempfile, time, unittest, urllib.error, urllib.request, uuid, signal
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+# Programs the project builds (cargo, npm, venv) are found by name, the way run_cmd and cli_cmd call them.
+os.environ["PATH"] = os.pathsep.join([str(ROOT / d) for d in ("target/debug", "target/release", "bin", "node_modules/.bin", ".venv/bin")] + [os.environ.get("PATH", "")])
 
 
 def _gate():
@@ -343,7 +358,7 @@ def run_acceptance(root: pathlib.Path, timeout: int = 1200) -> dict:
         return {"ok": True, "present": False, "passed": 0, "total": 0, "out": ""}
     install_harness(root)  # forge owns the harness: every run gets the current version
     cmd = ["python3", "-m", "unittest", "discover", "-s", ACCEPT_DIR, "-p", "test_*.py", "-t", ACCEPT_DIR]
-    p = subprocess.Popen(cmd, cwd=str(root), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    p = subprocess.Popen(cmd, cwd=str(root), env=bin_env(root), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
     try:
         out, _ = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:

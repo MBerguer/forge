@@ -2,6 +2,12 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.11] - 2026-12-03
+
+### Fixed
+- Forge finds the programs a project builds. `run_cmd` and `cli_cmd` call the program by name (`dealerline serve`), and Cargo puts it in `target/debug`, which was never on PATH. Every server check and every acceptance test failed with "command not found", whatever the code did. Forge, the harness and every verify now put `target/debug`, `target/release`, `bin`, `node_modules/.bin` and `.venv/bin` first on PATH.
+- The server check passes `PORT`, `DATA_DIR` and `DB_PATH` in the environment. Set inline before `run_cmd`, they came after the shell expanded `$PORT`, so `--port $PORT` got an empty value.
+
 ## [0.5.10] - 2026-12-03
 
 ### Fixed
