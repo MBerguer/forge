@@ -629,7 +629,7 @@ def cmd_supervise(args) -> int:
         save(last_exit=code, last_decision=f"{action}: {why}")
         if action == "finish":
             note(f"finished: {why}")
-            save(state="finished", phase="done", child_pid=None)
+            save(state="finished", phase="done" if code == 0 else why, child_pid=None)
             return 0
         if action == "wait":
             time.sleep(60)

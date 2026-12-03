@@ -2,6 +2,13 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.7] - 2026-12-03
+
+### Fixed
+- An empty fix plan no longer ends the run. Forge asks the Architect up to 3 times. If it still gets nothing, it builds one fix task per failing acceptance file, and each task's check is that file. A real run stopped with 5 hours left after two empty answers.
+- Workers can never write under `acceptance/`. Before, this was only a planner rule.
+- The dashboard shows why a run finished. "acceptance failed" or "blocked" appears in red. Before, every finished run showed "done".
+
 ## [0.5.6] - 2026-12-02
 
 ### Fixed

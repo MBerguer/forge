@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.6"
+__version__ = "0.5.7"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -509,6 +509,8 @@ def exec_tool(root: pathlib.Path, name: str, args: dict, allowed: set[str] | Non
         if name == "write_file":
             p = safe_path(root, args["path"])
             rel = str(p.relative_to(root.resolve()))
+            if rel.startswith("acceptance/"):
+                return "ERROR: acceptance/ belongs to the QA role. Fix the product so the tests pass."
             if allowed and rel not in allowed:
                 # Ownership keeps workers from editing other tasks' code or tests to make their own check pass.
                 return f"ERROR: {rel} is outside this task's files_owned ({', '.join(sorted(allowed))}). Edit only those files."
@@ -1503,6 +1505,26 @@ def unique_ids(new: list[dict], tasks: list[dict]) -> list[dict]:
     return new
 
 
+def fallback_fix_tasks(acceptance_out: str) -> list[dict]:
+    """Fix tasks without the model: one per failing acceptance file, with its failing tests and errors.
+    Its check is that acceptance file, so the task passes only when those tests do."""
+    groups: dict[str, list[str]] = {}
+    for line in failing_summary(acceptance_out, limit=20000).splitlines():
+        m = re.match(r"^(?:FAIL|ERROR): (\S+) \(([\w.]+)\)", line)
+        if m:
+            mod = m.group(2).split(".")[0]
+            groups.setdefault(mod, []).append(line)
+        elif groups and line.startswith("    "):
+            groups[list(groups)[-1]].append(line)
+    out = []
+    for mod, lines in sorted(groups.items(), key=lambda kv: -len(kv[1]))[:3]:
+        out.append({"title": f"Make the acceptance tests in acceptance/{mod}.py pass",
+                    "description": "Fix the product (never the tests) so these black-box tests pass:\n" + "\n".join(lines)[:2500],
+                    "files_owned": [],
+                    "verify_cmd": f"python3 -m unittest discover -s acceptance -p {mod}.py -t acceptance"})
+    return out
+
+
 def plan_fix_tasks(root: pathlib.Path, api_url: str, model: str, stack: dict, acceptance_out: str, round_num: int) -> list[dict]:
     """Acceptance failed: the Architect turns the failure into 1 to 3 small fix tasks with real tests."""
     contract = (forge_dir(root) / "CONTRACT.md").read_text(encoding="utf-8")
@@ -1523,10 +1545,22 @@ def plan_fix_tasks(root: pathlib.Path, api_url: str, model: str, stack: dict, ac
     if faults["title"]:
         user_prompt += f"{faults['report']}\n\nThis is the cause. The first task must: {faults['title'][21:]}.\n\n"
     user_prompt += "Return ONLY the JSON array."
-    msg, _, _, dt = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}], max_tokens=4096)
-    raw = extract_json_block(msg.get("content") or "")
-    if isinstance(raw, dict):
-        raw = next((v for v in raw.values() if isinstance(v, list)), [])
+    raw, dt = [], 0.0
+    for attempt in range(3):   # a reasoning model sometimes answers with nothing usable; ask again
+        note = "" if not attempt else "\n\nYour last answer had no usable JSON array. Answer with the JSON array only."
+        msg, _, _, d = call_llm(api_url, model, [{"role": "system", "content": sys_prompt},
+                                                 {"role": "user", "content": user_prompt + note}], max_tokens=12000)
+        dt += d
+        raw = extract_json_block(msg.get("content") or "")
+        if isinstance(raw, dict):
+            raw = next((v for v in raw.values() if isinstance(v, list)), [])
+        raw = [r for r in (raw or []) if isinstance(r, dict) and r.get("title")]
+        if raw:
+            break
+    if not raw:
+        raw = fallback_fix_tasks(acceptance_out)
+        if raw:
+            print(f"[forge] the Architect planned no fix, using {len(raw)} task(s) built from the failing tests", flush=True)
     fixes, prev = [], None
     for i, r in enumerate((raw or [])[:3], start=1):
         tid = f"F{round_num}-T{i}"

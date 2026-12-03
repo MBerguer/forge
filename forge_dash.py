@@ -489,7 +489,7 @@ function renderBadges(s,m){
   bs.hidden=!sv.state;
   if(sv.state){
     const left= sv.deadline_ts? Math.max(0,sv.deadline_ts-Date.now()/1000) : null;
-    bs.className='badge'+(sv.state==='running'?' ok':(sv.state==='failed'?' bad':''));
+    bs.className='badge'+(sv.state==='running'?' ok':((sv.state==='failed'||(sv.state==='finished'&&sv.phase!=='done'))?' bad':''));
     bs.innerHTML=`supervisor <b>${esc(sv.phase||sv.state)}</b>${sv.restarts?` · ${sv.restarts} reinicios`:''}${left!=null&&sv.state==='running'?` · quedan ${fmtDur(left)}`:''}`;
     bs.title=sv.last_decision||'';
   }

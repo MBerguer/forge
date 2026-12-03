@@ -552,6 +552,14 @@ check("inherit_proof: children keep evidence, files and the final check", all(k[
       and _kids[1].get("must_serve") and not _kids[0].get("must_serve"))
 check("apply_faults: evidence has its own field", "NOT SERVING" in _t.get("evidence", ""))
 
+_acc = ("ERROR: test_list (test_cli.TestCli.test_list)\nTraceback\nAssertionError: 1 != 0\n"
+        "ERROR: setUpClass (test_http.TestHttp)\nRuntimeError: app exited\nFAIL: test_add (test_cli.TestCli.test_add)\nAssertionError: x\n")
+_fb = lf.fallback_fix_tasks(_acc)
+check("fallback fixes: one task per failing acceptance file, biggest first", [x["title"] for x in _fb] ==
+      ["Make the acceptance tests in acceptance/test_cli.py pass", "Make the acceptance tests in acceptance/test_http.py pass"]
+      and "-p test_cli.py" in _fb[0]["verify_cmd"] and "test_list" in _fb[0]["description"])
+check("workers never write acceptance/", lf.exec_tool(WR, "write_file", {"path": "acceptance/test_x.py", "content": "x"}).startswith("ERROR"))
+
 # MCP handshake and a status call
 mcp = subprocess.Popen([_sys.executable, str(HERE / "forge_mcp.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}},
