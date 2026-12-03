@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.4"
+__version__ = "0.5.5"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -1768,6 +1768,8 @@ def apply_faults(task: dict, faults: dict) -> dict:
     if faults["serving"]:
         task["must_serve"] = True
     task["description"] = (task.get("description", "") + "\n\n" + faults["report"])[:4000]
+    # The fix may live in a file the planner did not list: the evidence decides what the task may edit.
+    task["files_owned"] = sorted(set(task.get("files_owned") or []) | set(faults["files"]))
     return task
 
 
@@ -2011,7 +2013,9 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                     # Compiling is not proof of wiring: the real program must know every command.
                     miss = check_wired(root, task["must_wire"])
                     if miss:
-                        passed, last_err = False, f"{miss}\n\n{product_faults(root, miss)['report']}"
+                        fresh = product_faults(root, miss)
+                        task["files_owned"] = sorted(set(task.get("files_owned") or []) | set(fresh["files"]))
+                        passed, last_err = False, f"{miss}\n\n{fresh['report']}"
                         print(f"[forge] {task['id']} passed its verify but a command is still not wired.", flush=True)
                     else:
                         keep = sorted(set(load_gate(root).get("wired", "").split()) | set(task["must_wire"]))
@@ -2019,7 +2023,9 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 if passed and task.get("must_serve"):
                     miss = check_serves(root)
                     if miss:
-                        passed, last_err = False, f"{miss}\n\n{product_faults(root, miss)['report']}"
+                        fresh = product_faults(root, miss)
+                        task["files_owned"] = sorted(set(task.get("files_owned") or []) | set(fresh["files"]))
+                        passed, last_err = False, f"{miss}\n\n{fresh['report']}"
                         print(f"[forge] {task['id']} passed its verify but the server does not listen on $PORT.", flush=True)
                     else:
                         save_gate_fields(root, serves="yes")

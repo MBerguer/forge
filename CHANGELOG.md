@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.5] - 2026-12-02
+
+### Fixed
+- A wiring or port fix task may now edit the files the evidence names. Before, the task kept the files the planner listed, so the worker was not allowed to touch the file that really runs, and it failed 3 times in a row.
+
 ## [0.5.4] - 2026-12-02
 
 ### Fixed
