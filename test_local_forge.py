@@ -536,7 +536,7 @@ check("product_faults: server fault gets a task title and evidence", "listen on 
       and "SERVER" in _f["report"] and "server.py" in _f["files"])
 _t = lf.apply_faults({"id": "F1-T1", "description": "x"}, _f)
 check("product_faults: shows the exact lines with the wrong port", f"server.py:2:" in _f["report"])
-check("apply_faults: the task must prove it serves", _t.get("must_serve") and "NOT SERVING" in _t["description"])
+check("apply_faults: the task must prove it serves", _t.get("must_serve"))
 check("apply_faults: the task may edit the files the evidence names", "server.py" in _t["files_owned"])
 lf.save_gate_fields(SV, run_cmd="python3 server.py good")
 check("check_serves: passes a server on $PORT", lf.check_serves(SV, timeout=30) is None)
@@ -545,6 +545,12 @@ check("gate: passes while the server listens on $PORT", lf.run_gate(SV, clean_st
 lf.save_gate_fields(SV, run_cmd="python3 server.py")
 check("gate: fails when the server stops using $PORT", not lf.run_gate(SV, clean_stack)[0])
 check("not_serving: no split", "not_serving" in lf.NO_SPLIT)
+
+_kids = [{"id": "a", "files_owned": ["x.go"]}, {"id": "b", "files_owned": []}]
+lf.inherit_proof({"evidence": "E", "must_serve": True, "files_owned": ["cli/root.go"]}, _kids)
+check("inherit_proof: children keep evidence, files and the final check", all(k["evidence"] == "E" and "cli/root.go" in k["files_owned"] for k in _kids)
+      and _kids[1].get("must_serve") and not _kids[0].get("must_serve"))
+check("apply_faults: evidence has its own field", "NOT SERVING" in _t.get("evidence", ""))
 
 # MCP handshake and a status call
 mcp = subprocess.Popen([_sys.executable, str(HERE / "forge_mcp.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)

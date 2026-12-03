@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.5"
+__version__ = "0.5.6"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -854,7 +854,9 @@ def repair_verify(root: pathlib.Path, api_url: str, model: str, task: dict, err:
     user_prompt = (
         f"Shared Contract:\n{contract[:3000]}\n\nProject files:\n{files[:2000]}\n\n"
         f"Task [{task['id']}]: {task['title']}\n{task['description'][:1500]}\n\n"
-        f"Current code of owned files (use the real export shapes, do not guess):\n{owned_snippets(root, task)}\n\n"
+        + (f"Measured on the real program (the new description must follow it):\n{task['evidence'][:2500]}\n\n"
+           if task.get("evidence") else "")
+        + f"Current code of owned files (use the real export shapes, do not guess):\n{owned_snippets(root, task)}\n\n"
         f"Broken verify_cmd:\n{task['verify_cmd']}\n\nIts error:\n{err[:1500]}\n\nReturn ONLY the JSON object."
     )
     msg, _, _, _ = call_llm(api_url, model, [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}], max_tokens=2048)
@@ -878,6 +880,9 @@ def rewrite_task(root: pathlib.Path, api_url: str, model: str, task: dict, err: 
     user_prompt = (
         f"Shared Contract:\n{contract[:3000]}\n\nProject files:\n{files[:2000]}\n\n"
         f"Task [{task['id']}]: {task['title']}\n{task['description'][:1500]}\n\n"
+        + (f"Measured on the real program (the new description must follow it):\n{task['evidence'][:2500]}\n\n"
+           if task.get("evidence") else "")
+        + f""
         f"Current code of owned files (use the real export shapes, do not guess):\n{owned_snippets(root, task)}\n\n"
         f"Current verify_cmd:\n{task['verify_cmd']}\n\nLast error:\n{err[:2000]}\n\n"
         f"What the worker wrote before rollback:\n{attempt_diff[:3000] or '(nothing)'}\n\nReturn ONLY the JSON object."
@@ -1245,6 +1250,19 @@ def learn_lesson(api_url: str, model: str, stack: dict, task: dict, first_err: s
 # =========================
 # PHASE 2: RECURSIVE SPLIT
 # =========================
+def inherit_proof(parent: dict, children: list[dict]):
+    """A split or re-plan keeps what the parent had to prove: every child sees the evidence and may edit its files,
+    and the last child must pass the same real-program checks."""
+    for c in children:
+        if parent.get("evidence"):
+            c["evidence"] = parent["evidence"]
+        if parent.get("must_wire") or parent.get("must_serve"):
+            c["files_owned"] = sorted(set(c.get("files_owned") or []) | set(parent.get("files_owned") or []))
+    for k in ("must_wire", "must_serve"):
+        if parent.get(k):
+            children[-1][k] = parent[k]
+
+
 def split_task_recursively(root: pathlib.Path, api_url: str, model: str, task: dict, last_error: str, attempt_diff: str = "") -> list[dict]:
     contract = (forge_dir(root) / "CONTRACT.md").read_text(encoding="utf-8")
     sys_prompt = (
@@ -1293,6 +1311,8 @@ def split_task_recursively(root: pathlib.Path, api_url: str, model: str, task: d
 
     log_event(root, "task_split", {"parent": task["id"], "children": [c["id"] for c in children], "dt_s": dt})
     append_progress(root, f"Split `{task['id']}` into `{', '.join(c['id'] for c in children)}` after failure.")
+    if children:
+        inherit_proof(task, children)
     return children
 
 
@@ -1323,6 +1343,8 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
     )
     user_parts = [
         f"## Assigned Task [{task['id']}]: {task['title']}\n{task['description']}",
+        *([f"## Measured on the real program (trust this over the description above)\n{task['evidence'][:3000]}"]
+          if task.get("evidence") else []),
         f"## Files Owned\n{', '.join(task.get('files_owned') or [])}",
         f"## Required Verification Command\n`{task['verify_cmd']}`",
         f"## Shared Contract (.forge/CONTRACT.md)\n{contract[:5000]}",
@@ -1767,7 +1789,7 @@ def apply_faults(task: dict, faults: dict) -> dict:
         task["must_wire"] = faults["unwired"]
     if faults["serving"]:
         task["must_serve"] = True
-    task["description"] = (task.get("description", "") + "\n\n" + faults["report"])[:4000]
+    task["evidence"] = faults["report"][:4000]   # its own field: rewrites and splits never drop it
     # The fix may live in a file the planner did not list: the evidence decides what the task may edit.
     task["files_owned"] = sorted(set(task.get("files_owned") or []) | set(faults["files"]))
     return task
@@ -2015,6 +2037,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                     if miss:
                         fresh = product_faults(root, miss)
                         task["files_owned"] = sorted(set(task.get("files_owned") or []) | set(fresh["files"]))
+                        task["evidence"] = fresh["report"][:4000]
                         passed, last_err = False, f"{miss}\n\n{fresh['report']}"
                         print(f"[forge] {task['id']} passed its verify but a command is still not wired.", flush=True)
                     else:
@@ -2025,6 +2048,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                     if miss:
                         fresh = product_faults(root, miss)
                         task["files_owned"] = sorted(set(task.get("files_owned") or []) | set(fresh["files"]))
+                        task["evidence"] = fresh["report"][:4000]
                         passed, last_err = False, f"{miss}\n\n{fresh['report']}"
                         print(f"[forge] {task['id']} passed its verify but the server does not listen on $PORT.", flush=True)
                     else:

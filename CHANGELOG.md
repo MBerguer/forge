@@ -2,6 +2,12 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.6] - 2026-12-02
+
+### Fixed
+- Evidence from the real program now lives in its own field on the task. The worker sees it on every attempt, marked as more reliable than the description. Before, the rewrite step replaced the description and dropped the evidence, and on a real Go run it sent the worker back to the copy of the file that never runs.
+- A split or re-plan keeps what the parent task had to prove. Every child gets the evidence and the files it names, and the last child must pass the same wiring or port check.
+
 ## [0.5.5] - 2026-12-02
 
 ### Fixed
