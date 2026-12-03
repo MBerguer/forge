@@ -535,6 +535,7 @@ _f = lf.product_faults(SV, f"$ python3 server.py\n-> {_m}")
 check("product_faults: server fault gets a task title and evidence", "listen on the port in $PORT" in _f["title"]
       and "SERVER" in _f["report"] and "server.py" in _f["files"])
 _t = lf.apply_faults({"id": "F1-T1", "description": "x"}, _f)
+check("product_faults: shows the exact lines with the wrong port", f"server.py:2:" in _f["report"])
 check("apply_faults: the task must prove it serves", _t.get("must_serve") and "NOT SERVING" in _t["description"])
 lf.save_gate_fields(SV, run_cmd="python3 server.py good")
 check("check_serves: passes a server on $PORT", lf.check_serves(SV, timeout=30) is None)

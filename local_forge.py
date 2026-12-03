@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.3"
+__version__ = "0.5.4"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -1601,6 +1601,22 @@ def _source_files(root: pathlib.Path):
             yield f, rel
 
 
+def twin_files(texts: dict) -> list[list[str]]:
+    """Pairs of source files with the same name and mostly the same lines: a fix can land in the copy that never runs."""
+    by_name: dict[str, list] = {}
+    for rel in texts:
+        by_name.setdefault(rel.name, []).append(rel)
+
+    def lines(rel):
+        return {l.strip() for l in texts[rel].splitlines() if len(l.strip()) > 12}
+
+    def similar(a, b) -> bool:
+        la, lb = lines(a), lines(b)
+        return bool(la and lb) and len(la & lb) / min(len(la), len(lb)) >= 0.5
+    return [[str(a), str(b)] for k, v in by_name.items() if len(v) == 2 and similar(*(a := v[0], b := v[1]))
+            and k not in ("__init__.py", "index.js", "index.ts", "mod.rs")]
+
+
 def wiring_report(root: pathlib.Path, probe: str) -> tuple[str, list[str], list[str]]:
     """For each command the program calls unknown: where the code defines it, and where the program really starts.
     Returns (report, commands that exist in code but are unreachable, files involved)."""
@@ -1635,15 +1651,7 @@ def wiring_report(root: pathlib.Path, probe: str) -> tuple[str, list[str], list[
         involved.update(dispatchers)
         lines.append(f"- Several files dispatch commands: {', '.join(dispatchers)}. Keep ONE dispatcher, the one main calls, "
                      "register every command there, and delete the other.")
-    by_name: dict[str, list[str]] = {}
-    for rel in texts:
-        by_name.setdefault(rel.name, []).append(str(rel))
-    def similar(a: str, b: str) -> bool:
-        la = {l.strip() for l in texts[pathlib.Path(a)].splitlines() if len(l.strip()) > 12}
-        lb = {l.strip() for l in texts[pathlib.Path(b)].splitlines() if len(l.strip()) > 12}
-        return bool(la and lb) and len(la & lb) / min(len(la), len(lb)) >= 0.5
-    twins = [v for k, v in by_name.items() if len(v) == 2 and similar(*v)
-             and k not in ("__init__.py", "index.js", "index.ts", "mod.rs")]
+    twins = twin_files(texts)
     if twins:
         involved.update(x for v in twins for x in v)
         lines.append("- These files exist twice, so a fix can land in the copy that never runs: "
@@ -1726,12 +1734,29 @@ def product_faults(root: pathlib.Path, evidence: str) -> dict:
     wiring, unwired, files = wiring_report(root, evidence)
     m = re.search(r"NOT SERVING:[^\n]*(?:\n(?!\$ |-> )[^\n]*){0,6}", evidence or "")
     serving = m.group(0).strip() if m else None
-    if serving and not files:
-        files = sorted(str(rel) for f, rel in _source_files(root)
-                       if MAIN_MARK.search(t := f.read_text(encoding="utf-8", errors="ignore")) or "PORT" in t)[:6]
+    serve_report = ""
+    if serving:
+        texts = {rel: f.read_text(encoding="utf-8", errors="ignore") for f, rel in _source_files(root)}
+        pm = re.search(r"listens on port (\d+)", serving)
+        needle = re.compile(rf"\b{pm.group(1)}\b" if pm else r"\bPORT\b")
+        hits = [f"{rel}:{i}: {l.strip()[:120]}" for rel, t in texts.items()
+                for i, l in enumerate(t.splitlines(), 1) if needle.search(l)][:12]
+        twins = twin_files(texts)
+        entries = [rel for rel, t in texts.items() if MAIN_MARK.search(t)]
+        serve_report = f"SERVER (checked by starting run_cmd with a PORT):\n{serving}"
+        if hits:
+            serve_report += (f"\nLines with {'port ' + pm.group(1) if pm else 'PORT'} (fix every one that main reaches):\n"
+                             + "\n".join(hits))
+        if twins:
+            serve_report += ("\nThese files exist twice, so a fix can land in the copy that never runs: "
+                             + "; ".join(" and ".join(v) for v in twins) + ". Keep the copy that main uses and delete the other.")
+        for rel in entries[:1]:
+            serve_report += f"\nEntry point {rel}:\n" + texts[rel][:1200]
+        files = sorted(set(files) | {h.split(":", 1)[0] for h in hits} | {x for v in twins for x in v}
+                       | {str(e) for e in entries[:1]})
     fixes = ([f"wire {', '.join(unwired)} into the dispatcher that main calls"] if unwired else []) + \
             (["make the server listen on the port in $PORT"] if serving else [])
-    report = "\n\n".join(x for x in (wiring, f"SERVER (checked by starting run_cmd with a PORT):\n{serving}" if serving else "") if x)
+    report = "\n\n".join(x for x in (wiring, serve_report) if x)
     return {"report": report, "unwired": unwired, "serving": serving, "files": files,
             "title": ("Fix the entry point: " + " and ".join(fixes)) if fixes else ""}
 
@@ -1986,7 +2011,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                     # Compiling is not proof of wiring: the real program must know every command.
                     miss = check_wired(root, task["must_wire"])
                     if miss:
-                        passed, last_err = False, miss
+                        passed, last_err = False, f"{miss}\n\n{product_faults(root, miss)['report']}"
                         print(f"[forge] {task['id']} passed its verify but a command is still not wired.", flush=True)
                     else:
                         keep = sorted(set(load_gate(root).get("wired", "").split()) | set(task["must_wire"]))
@@ -1994,7 +2019,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 if passed and task.get("must_serve"):
                     miss = check_serves(root)
                     if miss:
-                        passed, last_err = False, miss
+                        passed, last_err = False, f"{miss}\n\n{product_faults(root, miss)['report']}"
                         print(f"[forge] {task['id']} passed its verify but the server does not listen on $PORT.", flush=True)
                     else:
                         save_gate_fields(root, serves="yes")

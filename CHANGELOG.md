@@ -2,6 +2,12 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.4] - 2026-12-02
+
+### Fixed
+- The port evidence now points at the code. When the server listens on the wrong port, forge lists every line that holds that port number, the files that exist twice, and the entry point. On a real Go run the worker kept fixing the port in a copy of the file that `main` never reaches.
+- A task that fails the wiring or port check gets fresh evidence on every attempt, built from the code as it is now.
+
 ## [0.5.3] - 2026-12-02
 
 ### Fixed
