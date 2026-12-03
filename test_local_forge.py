@@ -201,7 +201,7 @@ check("replan: blocked node gets a new approach", _ids == ["T1"] and _tk[0]["sta
 check("replan: dependents wait for the new approach", _tk[-1]["id"] == "T2" and _tk[-1]["depends_on"] == [_tk[2]["id"]])
 lf.call_llm = _orig_llm
 check("decide: re-plan after retries while time is left", fa.decide(2, {**C0, "unblocks": 2, "hours_left": 5})[0] == "restart_replan"
-      and fa.decide(2, {**C0, "unblocks": 2, "hours_left": 0.5})[0] == "finish"
+      and fa.decide(2, {**C0, "unblocks": 2, "hours_left": 0.4})[0] == "finish"
       and fa.decide(2, {**C0, "unblocks": 2, "replans": 3, "hours_left": 5})[0] == "finish")
 # QA and harness: program name in run_cli args, AppTest without run_cmd, run_cmd derived by the Architect
 _CP = pathlib.Path(tempfile.mkdtemp()); (_CP / ".forge").mkdir()
@@ -593,6 +593,62 @@ check("mcp: initialize", resp[0]["result"]["serverInfo"]["name"] == "local-forge
 check("mcp: four tools", {t["name"] for t in resp[1]["result"]["tools"]} == {"forge_start", "forge_status", "forge_stop", "forge_resume"})
 check("mcp: status call returns JSON", resp[2]["result"]["isError"] is False and resp[2]["result"]["content"][0]["text"].lstrip().startswith("["))
 
+# ---- v0.5.9: zero tests, writing verifies, rollback, build output, green build, acceptance verdict
+cargo0 = "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s\n" * 2
+cargo1 = cargo0 + "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+check("zero tests: cargo filter matched nothing", lf.no_tests_ran(cargo0) is not None)
+check("zero tests: cargo with one real test passes", lf.no_tests_ran(cargo1) is None)
+check("zero tests: go -run matched nothing", lf.no_tests_ran("testing: warning: no tests to run\nok  \tex/store\t0.2s [no tests to run]\n") is not None)
+check("zero tests: go real run passes", lf.no_tests_ran("ok  \tex/store\t0.2s\n") is None)
+check("zero tests: node --test 0", lf.no_tests_ran("# tests 0\n# pass 0\n") is not None)
+check("writing verify: heredoc", lf.writes_files("mkdir -p src && cat > src/a.rs <<'EOF'\nfn a(){}\nEOF\ncargo test") is not None)
+check("writing verify: redirect into a source file", lf.writes_files("echo x > src/lib.rs && cargo test") is not None)
+check("writing verify: 2>&1, /dev/null and comparisons are fine",
+      lf.writes_files("cargo test store 2>&1 >/dev/null; [ $? -eq 0 ] && python3 -c 'assert 3 > 2'") is None)
+check("validate: verify that writes files is refused",
+      any("writes files" in i for i in lf.validate_plan_tasks([{"id": "T1", "verify_cmd": "cat > src/a.rs <<'E'\nE\ncargo test a"}], "rust")))
+G = pathlib.Path(tempfile.mkdtemp())
+subprocess.run("git init -q && echo a > f.txt && mkdir -p target && echo bin > target/app && git add -A && git commit -q -m init",
+               shell=True, cwd=G)
+(G / "f.txt").write_text("staged change\n"); subprocess.run("git add f.txt", shell=True, cwd=G)
+(G / "f.txt").write_text("staged then edited\n")
+lf.git_rollback_working_tree(G)
+check("rollback: staged edits are reverted too", (G / "f.txt").read_text() == "a\n" and not lf.tree_dirty(G))
+check("ignores: tracked target/ leaves git", lf.ensure_ignores(G, "rust") == ["target/"]
+      and "target/" in (G / ".gitignore").read_text()
+      and not subprocess.run("git ls-files target", shell=True, cwd=G, capture_output=True, text=True).stdout.strip()
+      and (G / "target" / "app").exists())
+B = pathlib.Path(tempfile.mkdtemp())
+subprocess.run("git init -q", shell=True, cwd=B)
+(B / "requirements.txt").write_text(""); (B / "bad.py").write_text("def x(:\n")
+subprocess.run("git add -A && git commit -q -m bad", shell=True, cwd=B)
+lf.save_stack(B, "python")
+bstate = {"tasks": [{"id": "T2", "title": "next", "status": "pending", "depends_on": [], "files_owned": []}]}
+fix = lf.ensure_green_build(B, lf.resolve_stack(B), bstate)
+check("green build: a broken commit gets a build fix first", fix is not None and bstate["tasks"][0]["id"] == "B1"
+      and fix["files_owned"] == ["bad.py"] and "bad.py" in fix["evidence"])
+check("green build: no second build fix while one is pending", lf.ensure_green_build(B, lf.resolve_stack(B), bstate) is None)
+# acceptance verdict, with a scripted acceptance runner
+V = pathlib.Path(tempfile.mkdtemp()); (V / "acceptance").mkdir()
+(V / "acceptance" / "test_a.py").write_text("class A:\n    def test_one(self): pass\n    def test_two(self): pass\n")
+_orig_run_acc = fq.run_acceptance
+fq.run_acceptance = lambda root, timeout=0: {"ok": False, "passed": 1, "total": 2, "out": "FAIL: test_two (test_a.A.test_two)\n", "restored": []}
+check("passing ids parsed", lf.passing_tests(V, fq.run_acceptance(V)) == {"test_a::test_one"})
+_, err = lf.acceptance_verdict(V, {"id": "X"}, {"acc_pass": ["test_a::test_two"], "acc_hist": [1]})
+check("verdict: a test that passed before and fails now is a regression", err.startswith("ACCEPTANCE REGRESSION") and "test_a::test_two" in err)
+_, err = lf.acceptance_verdict(V, {"id": "X", "raise_above": 1}, {"acc_pass": ["test_a::test_one"], "acc_hist": [1]})
+check("verdict: closing a fix round needs a higher score", err.startswith("ACCEPTANCE DID NOT MOVE"))
+_, err = lf.acceptance_verdict(V, {"id": "X", "raise_above": 0}, {"acc_pass": ["test_a::test_one"], "acc_hist": [0]})
+check("verdict: a higher score closes the round", err == "")
+fq.run_acceptance = _orig_run_acc
+child = [{"id": "c1"}, {"id": "c2"}]; lf.inherit_proof({"raise_above": 3}, child)
+check("python gate compiles root files", subprocess.run(lf.STACKS["python"]["gate"][0][0], shell=True, cwd=B, capture_output=True).returncode != 0)
+SB = pathlib.Path(tempfile.mkdtemp()); (SB / ".forge").mkdir()
+(SB / ".forge" / "tasks.json").write_text(_json.dumps({"tasks": [{"id": "T5", "status": "blocked", "last_error": "error at line 12"}]}))
+_s1 = fa.blocked_signature(SB)
+(SB / ".forge" / "tasks.json").write_text(_json.dumps({"tasks": [{"id": "T5", "status": "blocked", "last_error": "error at line 40"}]}))
+check("supervisor: same block on the same error has the same signature", _s1 and _s1 == fa.blocked_signature(SB))
+check("split keeps raise_above on the last child", child[-1].get("raise_above") == 3 and "raise_above" not in child[0])
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

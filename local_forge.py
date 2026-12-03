@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.8"
+__version__ = "0.5.9"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -176,7 +176,7 @@ STACKS = {
                  "Modules have no import-time side effects. Start servers only under if __name__ == '__main__'.",
         "verify_example": "python3 -m compileall -q src/store.py && python3 -m unittest tests/test_store.py",
         "gate": [
-            ("python3 -m compileall -q -x '(^|/)(\\.|acceptance/)' .", _has("pyproject.toml", "requirements.txt", "setup.py")),
+            ("python3 -m compileall -q -x '/\\.[^/]|/acceptance/' .", _has("pyproject.toml", "requirements.txt", "setup.py")),
             (PY_GATE, _python_tests),
         ],
         "test_runner": r"pytest|-m unittest",
@@ -272,6 +272,22 @@ FAKE_PASS_PATTERNS = re.compile(
 def find_fake_pass(output: str) -> str | None:
     m = FAKE_PASS_PATTERNS.search(output or "")
     return m.group(0) if m else None
+
+
+def no_tests_ran(output: str) -> str | None:
+    """A test command whose name filter matches nothing exits 0 in cargo, go and node. That proves nothing.
+    Only for a task's own verify: the project gate may run before any test exists."""
+    out = output or ""
+    cargo = re.findall(r"test result: \w+\. (\d+) passed; (\d+) failed", out)
+    if cargo and sum(int(a) + int(b) for a, b in cargo) == 0:
+        return "cargo ran 0 tests: the test name filter matched no test"
+    if re.search(r"\[no tests to run\]|no test files", out) and not re.search(
+            r"^--- (PASS|FAIL)|^ok\s+\S+\s+(\(cached\)|[\d.]+s)\s*(coverage:.*)?$", out, re.M):
+        return "go test ran 0 tests: the -run filter or package has no test"
+    m = re.search(r"^# (?:tests|pass) 0\s*$", out, re.M)
+    if m and not re.search(r"^# tests [1-9]", out, re.M):
+        return "node --test ran 0 tests"
+    return None
 
 
 def gate_file(root: pathlib.Path) -> pathlib.Path:
@@ -417,6 +433,38 @@ def run_gate(root: pathlib.Path, stack: dict, include_smoke: bool = False) -> tu
     return True, ""
 
 
+def build_cmd(root: pathlib.Path, stack: dict) -> str:
+    return " && ".join(cmd for cmd, cond in stack["gate"] if cond(root))
+
+
+ERROR_PATH = re.compile(r"(?:-->\s*|^|\s)((?:[\w.-]+/)*[\w.-]+\.(?:rs|go|py|js|ts|java))(?::\d+)", re.M)
+
+
+def ensure_green_build(root: pathlib.Path, stack: dict, state: dict) -> dict | None:
+    """The last commit must build and pass its own tests. When it does not, the first task is to fix the build,
+    with the compiler output as evidence: every other task would fail on the same error."""
+    tasks = state.get("tasks") or []
+    if not tasks or any(t.get("build_fix") and t["status"] in ("pending", "in_progress") for t in tasks):
+        return None
+    ok, out = run_gate(root, stack)
+    if ok or not build_cmd(root, stack):
+        return None
+    named = [m.group(1) for m in ERROR_PATH.finditer(out)] + re.findall(r'File "(?:\./)?([^"]+)", line \d+', out)
+    files = sorted({f.lstrip("./") for f in named if (root / f.lstrip("./")).is_file()})[:8]
+    n = sum(1 for t in tasks if t.get("build_fix")) + 1
+    fix = {"id": f"B{n}", "title": "Fix the build: the last commit does not compile or its tests fail",
+           "description": "Make the project build and its tests pass again. Change only what the errors point to. "
+                          "Keep every feature that exists.",
+           "depends_on": [], "files_owned": files, "verify_cmd": build_cmd(root, stack), "depth": 0, "status": "pending",
+           "attempts": 0, "max_attempts": 3, "build_fix": True, "evidence": out[-4000:]}
+    at = next((i for i, t in enumerate(tasks) if t["status"] == "pending"), len(tasks))
+    tasks[at:at] = unique_ids([fix], tasks)
+    log_event(root, "build_broken", {"id": fix["id"], "files": files})
+    append_progress(root, f"The last commit does not build. Added `{fix['id']}` to fix it first.")
+    print(f"[forge] the last commit does not build; {fix['id']} fixes it first", flush=True)
+    return fix
+
+
 def utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -471,17 +519,56 @@ def git_commit_all(root: pathlib.Path, msg: str) -> bool:
     rc, out, _ = run_sh("git status --porcelain", root)
     if not out.strip():
         return False
-    run_sh("git add -A", root)
     safe_msg = msg.replace('"', "'")
-    rc, _, _ = run_sh(f'git commit -q -m "{safe_msg}"', root)
-    return rc == 0
+    for _ in range(2):
+        run_sh("git add -A", root)
+        rc, _, err = run_sh(f'git commit -q -m "{safe_msg}"', root)
+        if rc == 0:
+            return True
+        # Unmerged index entries (a failed stash pop) block every commit. Clear the index and try once more.
+        run_sh("git reset -q", root)
+    log_event(root, "commit_failed", {"msg": msg[:120], "err": (err or "")[-300:]})
+    print(f"[forge] git commit failed: {(err or '').strip()[-300:]}", flush=True)
+    return False
 
 
 def git_rollback_working_tree(root: pathlib.Path):
-    """Revert uncommitted edits and remove untracked non-.forge files after a failed node."""
+    """Put the tree back to HEAD after a failed node: staged and unstaged edits and untracked files, outside .forge."""
     # Keep .forge out of the rollback: tasks.json and progress.md must survive a failed node.
+    # reset first: checkout alone restores from the index, so staged edits and conflicts would survive.
+    run_sh("git reset -q -- . ':(exclude).forge'", root)
     run_sh("git checkout -- . ':(exclude).forge'", root)
     run_sh("git clean -fd -e .forge", root)
+
+
+def tree_dirty(root: pathlib.Path) -> bool:
+    _, out, _ = run_sh("git status --porcelain -- . ':(exclude).forge'", root)
+    return bool(out.strip())
+
+
+BUILD_OUTPUT = {"rust": ["target/"], "node": ["node_modules/", "dist/"], "node-ts": ["node_modules/", "dist/"],
+                "python": ["__pycache__/", ".venv/", ".pytest_cache/", "*.pyc"], "go": [], "java": ["target/", "build/"]}
+
+
+def ensure_ignores(root: pathlib.Path, stack_id: str) -> list[str]:
+    """Build output never goes into git. Tracked build files make every stash, rollback and commit fragile."""
+    want = [".DS_Store", "node_modules/", "__pycache__/", ".forge/events.jsonl", *BUILD_OUTPUT.get(stack_id, [])]
+    gi = root / ".gitignore"
+    have = gi.read_text(encoding="utf-8").splitlines() if gi.exists() else []
+    add = [w for w in dict.fromkeys(want) if w not in have]
+    if add:
+        gi.write_text("\n".join([*have, *add]).strip() + "\n", encoding="utf-8")
+    untracked = []
+    for d in BUILD_OUTPUT.get(stack_id, []):
+        if d.endswith("/"):
+            _, out, _ = run_sh(f"git ls-files -- '{d}' | head -1", root)
+            if out.strip():
+                run_sh(f"git rm -r -q --cached -- '{d}'", root)
+                untracked.append(d)
+    if add or untracked:
+        run_sh("git add .gitignore", root)
+        run_sh("git commit -q -m 'chore: keep build output out of git'", root)
+    return untracked
 
 
 def safe_path(root: pathlib.Path, rel: str) -> pathlib.Path:
@@ -649,6 +736,16 @@ def is_verify_broken(err: str) -> bool:
     return bool(BROKEN_VERIFY_PATTERNS.search(err or ""))
 
 
+WRITING_VERIFY = re.compile(
+    r"<<-?\s*['\"]?\w+|\bcat\s+>|\btee\s|\btouch\s|\bsed\s+-i|\bgit\s+(add|commit|checkout|reset|stash)\b|"
+    r"(?<![0-9&<>-])>>?\s*(?!/dev/null)[\w./-]+\.(rs|go|py|js|ts|tsx|toml|json|mod|java|html|css|sql|md|yaml|yml)\b")
+
+
+def writes_files(vc: str) -> str | None:
+    m = WRITING_VERIFY.search(vc or "")
+    return m.group(0) if m else None
+
+
 WEAK_CHECK_HEADS = {"grep", "egrep", "test", "[", "ls", "cat", "wc", "echo", "true", "stat", "file", "head", "tail", ":"}
 
 
@@ -745,6 +842,9 @@ def same_error_without_code(root: pathlib.Path, cmd: str, sig: str) -> bool:
         # Drop whatever the check created on the clean tree, then bring the worker's changes back.
         run_sh("git checkout -q -- . 2>/dev/null; git clean -fdq -e .forge", root)
         prc, _, perr = run_sh("git stash pop -q", root)
+        if prc != 0:  # clear the index and the tree the check left, then try again
+            run_sh("git reset -q; git checkout -q -- . 2>/dev/null; git clean -fdq -e .forge", root)
+            prc, _, perr = run_sh("git stash pop -q", root)
         if prc != 0:
             print(f"[forge] could not restore the worker's changes from git stash: {perr.strip()[:200]}", flush=True)
 
@@ -782,6 +882,9 @@ def validate_plan_tasks(tasks: list[dict], stack_id: str = "generic") -> list[st
             issues.append(f"{t['id']}: owns {', '.join(owned_accept)}. The acceptance/ folder belongs to the QA role; tasks never edit it.")
         if vc in ("", "true", ":"):
             issues.append(f"{t['id']}: verify_cmd is empty or trivial. It must call the toolchain's real check.")
+        elif writes_files(vc):
+            issues.append(f"{t['id']}: verify_cmd writes files (`{writes_files(vc)}`). A verify only checks. "
+                          "The worker writes the code; the verify runs tests on it.")
         elif is_weak_verify(vc):
             issues.append(f"{t['id']}: verify_cmd only checks that files or text exist. It must run a test of the behavior.")
         elif runner and not re.search(runner, vc):
@@ -964,6 +1067,9 @@ def run_plan(root: pathlib.Path, api_url: str, model: str, idea_text: str, stack
         "- Prefer zero external dependencies or standard toolchains already installed.\n"
         f"- Stack rules ({stack['id']}): {stack['rules']}\n"
         f"- Tests: {TEST_RULE}\n"
+        "- T1 is a walking skeleton: the real entry point, the command dispatcher with EVERY command of the product "
+        "registered (bodies may return 'not implemented'), the server listening on $PORT with GET /health when the product "
+        "has HTTP, and one test that runs. Every later task fills in one feature on top of it and never adds a second entry point.\n"
         "- Keep each task small enough for a focused local coding worker with a fresh 4K-token context."
         + (f"\n- {fq.lessons_block(stack['id'])}" if fq.lessons_block(stack["id"]) else "")
         + (f"\n- {planner_lessons()}" if planner_lessons() else "")
@@ -1239,6 +1345,50 @@ def write_area_tests(api_url: str, model: str, ctx: str, area: dict, gate: dict,
     return None
 
 
+def ar_last_passed(state: dict) -> int:
+    hist = state.get("acc_hist") or []
+    return hist[-1] if hist else 0
+
+
+FAILED_TEST = re.compile(r"^(?:FAIL|ERROR): (test_\w+) \(([\w.]+)\)", re.M)
+
+
+def passing_tests(root: pathlib.Path, ar: dict) -> set[str] | None:
+    """module::test ids of the acceptance tests that passed, or None when the output does not say which."""
+    declared = {f"{f.stem}::{n}" for f in fq.acceptance_files(root) for n in fq.test_names(f.read_text(encoding="utf-8"))}
+    if ar.get("passed", 0) == 0:
+        return set()
+    if ar.get("passed") == ar.get("total"):
+        return declared
+    failed = {f"{m.group(2).split('.')[0]}::{m.group(1)}" for m in FAILED_TEST.finditer(ar.get("out", ""))}
+    passing = declared - failed
+    return passing if len(passing) == ar["passed"] else None
+
+
+def acceptance_verdict(root: pathlib.Path, task: dict, state: dict) -> tuple[dict, str]:
+    """After a task passes its verify and the gate: the black-box suite must not lose a test that passed before,
+    and a task that closes a fix round must raise the score. Returns (acceptance result, error or "")."""
+    ar = fq.run_acceptance(root)
+    note_restored(root, ar)
+    before = set(state.get("acc_pass") or [])
+    now = passing_tests(root, ar)
+    lost = sorted(before - now) if now is not None else []
+    if lost or (now is None and ar["passed"] < ar_last_passed(state)):
+        ar2 = fq.run_acceptance(root)  # one rerun, so a flaky test does not fail a good task
+        now2 = passing_tests(root, ar2)
+        lost2 = sorted(before - now2) if now2 is not None else []
+        if not (lost2 or (now2 is None and ar2["passed"] < ar_last_passed(state))):
+            ar, now, lost = ar2, now2, []
+        else:
+            ar, lost = ar2, lost2 or ["(the count dropped)"]
+            return ar, ("ACCEPTANCE REGRESSION: these black-box tests passed before this task and fail now: "
+                        f"{', '.join(lost[:15])}. Keep them passing.\n{ar['out'][-2500:]}")
+    if task.get("raise_above") is not None and ar["passed"] <= task["raise_above"]:
+        return ar, (f"ACCEPTANCE DID NOT MOVE: this task closes a fix round, so it is done only when more than "
+                    f"{task['raise_above']} black-box tests pass. Now {ar['passed']}/{ar['total']}. Failing output:\n{ar['out'][-2500:]}")
+    return ar, ""
+
+
 def note_restored(root: pathlib.Path, ar: dict) -> None:
     if ar.get("restored"):
         log_event(root, "acceptance_restored", {"files": ar["restored"]})
@@ -1327,8 +1477,8 @@ def inherit_proof(parent: dict, children: list[dict]):
             c["evidence"] = parent["evidence"]
         if parent.get("must_wire") or parent.get("must_serve"):
             c["files_owned"] = sorted(set(c.get("files_owned") or []) | set(parent.get("files_owned") or []))
-    for k in ("must_wire", "must_serve"):
-        if parent.get(k):
+    for k in ("must_wire", "must_serve", "raise_above"):
+        if parent.get(k) is not None and parent.get(k) != []:
             children[-1][k] = parent[k]
 
 
@@ -1463,7 +1613,7 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
             task["verify_cmd"] = localize_cmd(task["verify_cmd"], root)
             vrc, vout, verr = run_sh(task["verify_cmd"], root, timeout=120)
             vcomb = (vout + "\n" + verr).strip()
-            if vrc == 0 and not find_fake_pass(vcomb):
+            if vrc == 0 and not find_fake_pass(vcomb) and not (not task.get("build_fix") and no_tests_ran(vcomb)):
                 print(f"  [worker:{task['id']}] verify passed after turn {turn}, stopping early", flush=True)
                 break
             tail = "\n".join(vcomb.splitlines()[-25:])
@@ -1474,7 +1624,7 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
     rc, out, err = run_sh(task["verify_cmd"], root, timeout=120)
     combined = (out + "\n" + err).strip()
     passed = rc == 0
-    fake = find_fake_pass(combined) if passed else None
+    fake = (find_fake_pass(combined) or (None if task.get("build_fix") else no_tests_ran(combined))) if passed else None
     if fake:
         passed = False
         combined += f"\n[forge] verify exited 0 but shows a check that did not really run: '{fake}'. A pass needs real checks."
@@ -1950,6 +2100,7 @@ def integration_check(root: pathlib.Path, api_url: str, model: str, stack: dict,
         if new:
             # Run them next: everything still pending is built on top of a working entry point.
             at = next((i for i, t in enumerate(tasks) if t["status"] == "pending"), len(tasks))
+            new[-1]["raise_above"] = ar_last_passed(state)
             tasks[at:at] = unique_ids(new, tasks)
             log_event(root, "integration_tasks", {"n": n, "ids": [t["id"] for t in new]})
     return cause
@@ -2017,6 +2168,18 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
             save_tasks(root, state)
             append_progress(root, f"Startup recovery reset nodes to pending: {', '.join(recovered)}")
             print(f"[forge] Recovered nodes to pending: {', '.join(recovered)}", flush=True)
+
+        untracked = ensure_ignores(root, stack["id"])
+        if untracked:
+            log_event(root, "build_output_untracked", {"dirs": untracked})
+            print(f"[forge] stopped tracking build output: {', '.join(untracked)}", flush=True)
+        if tree_dirty(root) or run_sh("git ls-files -u | head -1", root)[1].strip():
+            git_rollback_working_tree(root)
+            log_event(root, "tree_cleaned", {"id": "startup"})
+            print("[forge] the tree had uncommitted edits from an earlier run; reset to the last commit", flush=True)
+        state = load_tasks(root)
+        ensure_green_build(root, stack, state)
+        save_tasks(root, state)
 
         deadline = time.time() + max_hours * 3600.0
         t_start = time.time()
@@ -2089,6 +2252,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                     exit_code = EXIT_ACCEPT_FAIL
                     break
                 state["fix_round"] = fix_round + 1
+                fixes[-1]["raise_above"] = ar_last_passed(state)
                 state["tasks"].extend(unique_ids(fixes, state["tasks"]))
                 save_tasks(root, state)
                 continue
@@ -2126,7 +2290,11 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
             log_event(root, "task_started", {"id": task["id"], "depth": task["depth"], "title": task["title"][:120]})
 
             passed, last_err, first_err = False, "", ""
+            task_ar = None
             prev_ev = None
+            if tree_dirty(root):  # every task starts from the last green commit
+                git_rollback_working_tree(root)
+                log_event(root, "tree_cleaned", {"id": task["id"]})
             lessons = fq.lessons_block(stack["id"])
             while task["attempts"] < task.get("max_attempts", 3) and time.time() < deadline:
                 task["attempts"] += 1
@@ -2162,6 +2330,13 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                         passed, last_err = False, f"PROJECT GATE FAILED ({stack['id']}):\n{gate_out}"
                         log_event(root, "gate_failed", {"id": task["id"], "stack": stack["id"]})
                         print(f"[forge] {task['id']} passed its verify but the project gate failed.", flush=True)
+                task_ar = None
+                if passed and fq.acceptance_files(root):
+                    task_ar, acc_err = acceptance_verdict(root, task, state)
+                    if acc_err:
+                        passed, last_err = False, acc_err
+                        log_event(root, "acceptance_rejected", {"id": task["id"], "passed": task_ar["passed"], "why": acc_err[:120]})
+                        print(f"[forge] {task['id']} passed its verify but {acc_err.split(':')[0].lower()}.", flush=True)
                 if passed:
                     break
                 first_err = first_err or last_err
@@ -2223,8 +2398,12 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                         print(f"[forge] lesson extraction failed: {e}", flush=True)
                 if fq.acceptance_files(root):
                     # Progress the user can trust: how many black-box tests the product passes now.
-                    ar = fq.run_acceptance(root)
-                    note_restored(root, ar)
+                    ar = task_ar or fq.run_acceptance(root)
+                    if task_ar is None:
+                        note_restored(root, ar)
+                    now_pass = passing_tests(root, ar)
+                    if now_pass is not None:
+                        state["acc_pass"] = sorted(now_pass)
                     log_event(root, "acceptance_progress", {"id": task["id"], "passed": ar["passed"], "total": ar["total"]})
                     print(f"[forge] acceptance tests after {task['id']}: {ar['passed']}/{ar['total']}", flush=True)
                     hist = state.setdefault("acc_hist", [])

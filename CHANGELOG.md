@@ -2,6 +2,22 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.9] - 2026-12-03
+
+### Fixed
+- A task's verify that runs 0 tests fails. `cargo test <name>`, `go test -run <name>` and `node --test` exit 0 when the filter matches nothing. On a Rust run, 4 tasks passed this way in 30 seconds each, with no code behind them.
+- A verify can only check. The plan check refuses a verify that writes files: heredocs, `cat >`, `tee`, `touch`, `sed -i`, git writes, or a redirect into a source file.
+- Every task starts from the last green commit. The rollback after a failed task now also clears staged edits and merge conflicts. Before, `git checkout` kept staged edits, so each task started on the broken tree of the task before it.
+- Build output stays out of git. Forge writes the stack's ignores (`target/`, `node_modules/`, `.venv/`) and stops tracking files that were committed. A tracked `target/` made a `git stash pop` fail, and from then on every commit and rollback failed.
+- A run starts on a green build. If the last commit does not build or its tests fail, the first task fixes the build, with the compiler output as evidence.
+- A commit that fails clears the index and tries again, and the failure is logged.
+- The Python gate compiles the project again. Its exclude pattern matched the `./` of every path, so it checked nothing.
+
+### Changed
+- Acceptance decides when a task is done. A task that breaks a black-box test that passed before is sent back, after one rerun to rule out a flaky test. The last task of a fix round or an integration check must raise the score.
+- T1 of every plan is a walking skeleton: the entry point, the dispatcher with every command registered, the server on `$PORT` with `/health`, and one test.
+- The supervisor skips the retry when the same tasks block on the same errors again, and goes to a re-plan. A re-plan needs half an hour left (it was one hour).
+
 ## [0.5.8] - 2026-12-03
 
 ### Fixed

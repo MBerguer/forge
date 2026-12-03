@@ -40,7 +40,7 @@ MAX_CRASH_RESTARTS = 8
 BACKOFF_BASE = float(os.environ.get("FORGE_BACKOFF_BASE", "30"))  # seconds; doubles per crash, capped at 10 min
 MAX_UNBLOCKS = 2  # blocked runs in a row that finish no task; a run that makes progress resets the count
 MAX_ACCEPT_RETRIES = 1  # fix sets in a row that do not raise the acceptance score
-MAX_REPLANS = 3  # after the retries run out, the Architect re-plans the blocked part, while at least an hour is left
+MAX_REPLANS = 3  # after the retries run out, the Architect re-plans the blocked part, while at least half an hour is left
 
 
 def _lf():
@@ -509,6 +509,14 @@ def best_acceptance(project: pathlib.Path) -> int:
     return best
 
 
+def blocked_signature(project: pathlib.Path) -> str:
+    """Which tasks blocked and on which errors, with the noise removed. Equal signatures mean a retry changed nothing."""
+    lf = _lf()
+    tasks = read_json(project / ".forge" / "tasks.json", {}).get("tasks") or []
+    parts = sorted(f"{t['id']}:{lf.error_signature(t.get('last_error', ''))}" for t in tasks if t.get("status") == "blocked")
+    return "|".join(parts)
+
+
 def done_count(project: pathlib.Path) -> int:
     tasks = read_json(project / ".forge" / "tasks.json", {}).get("tasks") or []
     return sum(1 for t in tasks if t.get("status") == "done")
@@ -526,7 +534,7 @@ def decide(code: int, c: dict) -> tuple[str, str]:
     if code == lf.EXIT_BLOCKED:
         if c["unblocks"] < MAX_UNBLOCKS:
             return "restart_unblock", "blocked nodes get another ladder"
-        if c.get("replans", 0) < MAX_REPLANS and c.get("hours_left", 0) >= 1:
+        if c.get("replans", 0) < MAX_REPLANS and c.get("hours_left", 0) >= 0.5:
             return "restart_replan", "retries ran out, the Architect re-plans the blocked part"
         return "finish", "blocked"
     if code == lf.EXIT_ACCEPT_FAIL:
@@ -618,6 +626,13 @@ def cmd_supervise(args) -> int:
             elif time.time() > deadline + 300:
                 kill_group(child.pid)
         code = child.wait()
+        if code == lf.EXIT_BLOCKED:
+            sig = blocked_signature(project)
+            if sig and sig == sup.get("blocked_sig") and sup["unblocks"] < MAX_UNBLOCKS and done_count(project) == done_before:
+                # The same tasks blocked on the same errors again: another identical ladder would spend hours for nothing.
+                note(f"run {n} blocked on the same errors as before, so it skips the retry and goes to a re-plan")
+                sup["unblocks"] = MAX_UNBLOCKS
+            sup["blocked_sig"] = sig
         if code == lf.EXIT_BLOCKED and done_count(project) > done_before and sup["unblocks"]:
             note(f"run {n} finished {done_count(project) - done_before} task(s) before it blocked, so the retry count starts again")
             sup["unblocks"] = 0
