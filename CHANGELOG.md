@@ -2,6 +2,13 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.10] - 2026-12-03
+
+### Fixed
+- A pipe into `tail` or `head` no longer hides a failed check. `cargo test x | tail -3` exited with tail's code, so a build error passed. Forge reads the whole output itself, so it drops those pipes from every verify.
+- A `cargo test` verify that prints no `test result` line fails.
+- Rust files that no `mod` declaration reaches fail the gate. Cargo skips them without a word. On a real run, 3 tasks passed while their files were never compiled. The failing task may now edit the parent file that declares the module, and the plan gives that file to any task that adds a source file.
+
 ## [0.5.9] - 2026-12-03
 
 ### Fixed

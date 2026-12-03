@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.9"
+__version__ = "0.5.10"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -274,10 +274,12 @@ def find_fake_pass(output: str) -> str | None:
     return m.group(0) if m else None
 
 
-def no_tests_ran(output: str) -> str | None:
+def no_tests_ran(output: str, cmd: str = "") -> str | None:
     """A test command whose name filter matches nothing exits 0 in cargo, go and node. That proves nothing.
     Only for a task's own verify: the project gate may run before any test exists."""
     out = output or ""
+    if re.search(r"\bcargo (?:test|nextest)\b", cmd or "") and "test result:" not in out and "PASS [" not in out:
+        return "cargo test printed no test result, so no test ran"
     cargo = re.findall(r"test result: \w+\. (\d+) passed; (\d+) failed", out)
     if cargo and sum(int(a) + int(b) for a, b in cargo) == 0:
         return "cargo ran 0 tests: the test name filter matched no test"
@@ -378,7 +380,16 @@ def localize_cmd(cmd: str, root: pathlib.Path) -> str:
             break
         out = new
     out = re.sub(r"^\s*(&&|;|\|\|)\s*", "", out)
-    return keep_exit_code(out or (cmd or ""))
+    return keep_exit_code(drop_output_trims(out or (cmd or "")))
+
+
+OUTPUT_TRIM = re.compile(r"\s*\|\s*(?:tail|head)(?:\s+-[nc])?\s+[-+]?\d+\b")
+
+
+def drop_output_trims(cmd: str) -> str:
+    """`cargo test x | tail -3` exits with tail's code, so a failed build passes. Forge reads the whole output
+    itself, so a pipe into tail or head only hides the check's exit code. Drop it."""
+    return OUTPUT_TRIM.sub("", cmd or "")
 
 
 def save_gate_fields(root: pathlib.Path, **fields):
@@ -425,6 +436,12 @@ def run_gate(root: pathlib.Path, stack: dict, include_smoke: bool = False) -> tu
         fake = find_fake_pass(combined)
         if fake:
             return False, f"$ {cmd}\nexit 0, but the output shows a check that did not really run: '{fake}'\n" + combined[-800:]
+    if stack.get("id") == "rust":
+        orphans = rust_orphans(root)
+        if orphans:
+            return False, ("NOT COMPILED: these files are not part of the crate, so cargo never builds or tests them: "
+                           f"{', '.join(orphans[:10])}. Declare each one with `mod <name>;` in its parent "
+                           "(src/main.rs or src/lib.rs, or the folder's mod.rs), or delete it.")
     miss = check_wired(root, load_gate(root).get("wired", "").split())
     if not miss and load_gate(root).get("serves") == "yes":
         miss = check_serves(root)
@@ -463,6 +480,25 @@ def ensure_green_build(root: pathlib.Path, stack: dict, state: dict) -> dict | N
     append_progress(root, f"The last commit does not build. Added `{fix['id']}` to fix it first.")
     print(f"[forge] the last commit does not build; {fix['id']} fixes it first", flush=True)
     return fix
+
+
+def rust_orphans(root: pathlib.Path) -> list[str]:
+    """Rust files under src/ that no `mod` declaration reaches. Cargo skips them without a word."""
+    src = root / "src"
+    if not src.is_dir():
+        return []
+    files = [f for f in src.rglob("*.rs") if "target" not in f.parts]
+    text = {f: f.read_text(encoding="utf-8", errors="ignore") for f in files}
+    out = []
+    for f in files:
+        rel = f.relative_to(src)
+        if rel.parts[0] == "bin" or str(rel) in ("main.rs", "lib.rs"):
+            continue
+        name = f.parent.name if f.name == "mod.rs" else f.stem
+        decl = re.compile(rf"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+{re.escape(name)}\s*[;{{]|#\[path\s*=\s*\"[^\"]*{re.escape(f.name)}\"")
+        if not any(decl.search(t) for g, t in text.items() if g != f):
+            out.append(str(f.relative_to(root)))
+    return sorted(out)
 
 
 def utc_now() -> str:
@@ -759,6 +795,7 @@ def is_weak_verify(vc: str) -> bool:
 FAILURE_CLASSES = [
     ("fake_pass", re.compile(r"did not really run")),
     ("not_serving", re.compile(r"NOT SERVING:|did not listen on \$PORT")),
+    ("not_compiled", re.compile(r"NOT COMPILED:")),
     ("unwired", re.compile(r"NOT WIRED:|unknown (?:sub)?command|invalid choice: '|No such command", re.I)),
     ("timeout", re.compile(r"TIMEOUT: command exceeded")),
     ("gate", re.compile(r"PROJECT GATE FAILED")),
@@ -785,11 +822,13 @@ FAILURE_HINTS = {
     "unwired": "The program does not know a command that the code defines. The entry point never reaches that code, "
                "often because two dispatchers exist and main calls the other one. Register the command in the dispatcher "
                "that main really calls, and delete the unused dispatcher. Building is not proof: run the real program.",
+    "not_compiled": "Some source files are not part of the build, so nothing in them is compiled or tested. "
+                    "Declare each module in its parent file. Building is not proof while a file is left out.",
     "stuck": "The same error came back after the code changed, so the code is not the cause. The verify command or "
              "the environment is wrong (bad path, wrong directory, wrong test name, missing setup). Fix the command.",
 }
 VERIFY_FAULTS = {"fake_pass", "timeout", "verify_broken", "stuck"}   # remedy: repair the verify_cmd
-NO_SPLIT = {"missing_dependency", "interface_mismatch", "gate", "stuck", "unwired", "not_serving"}  # remedy: rewrite, skip the split
+NO_SPLIT = {"missing_dependency", "interface_mismatch", "gate", "stuck", "unwired", "not_serving", "not_compiled"}  # remedy: rewrite, skip the split
 LLM_KINDS = ("logic", "verify_broken", "missing_dependency", "interface_mismatch")
 
 
@@ -1070,6 +1109,7 @@ def run_plan(root: pathlib.Path, api_url: str, model: str, idea_text: str, stack
         "- T1 is a walking skeleton: the real entry point, the command dispatcher with EVERY command of the product "
         "registered (bodies may return 'not implemented'), the server listening on $PORT with GET /health when the product "
         "has HTTP, and one test that runs. Every later task fills in one feature on top of it and never adds a second entry point.\n"
+        "- A task that adds a source file also owns the file that registers it (the parent module, the package index or the router).\n"
         "- Keep each task small enough for a focused local coding worker with a fresh 4K-token context."
         + (f"\n- {fq.lessons_block(stack['id'])}" if fq.lessons_block(stack["id"]) else "")
         + (f"\n- {planner_lessons()}" if planner_lessons() else "")
@@ -1613,7 +1653,7 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
             task["verify_cmd"] = localize_cmd(task["verify_cmd"], root)
             vrc, vout, verr = run_sh(task["verify_cmd"], root, timeout=120)
             vcomb = (vout + "\n" + verr).strip()
-            if vrc == 0 and not find_fake_pass(vcomb) and not (not task.get("build_fix") and no_tests_ran(vcomb)):
+            if vrc == 0 and not find_fake_pass(vcomb) and not (not task.get("build_fix") and no_tests_ran(vcomb, task["verify_cmd"])):
                 print(f"  [worker:{task['id']}] verify passed after turn {turn}, stopping early", flush=True)
                 break
             tail = "\n".join(vcomb.splitlines()[-25:])
@@ -1624,7 +1664,7 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
     rc, out, err = run_sh(task["verify_cmd"], root, timeout=120)
     combined = (out + "\n" + err).strip()
     passed = rc == 0
-    fake = (find_fake_pass(combined) or (None if task.get("build_fix") else no_tests_ran(combined))) if passed else None
+    fake = (find_fake_pass(combined) or (None if task.get("build_fix") else no_tests_ran(combined, task["verify_cmd"]))) if passed else None
     if fake:
         passed = False
         combined += f"\n[forge] verify exited 0 but shows a check that did not really run: '{fake}'. A pass needs real checks."
@@ -2328,6 +2368,12 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                     gate_ok, gate_out = run_gate(root, stack)
                     if not gate_ok:
                         passed, last_err = False, f"PROJECT GATE FAILED ({stack['id']}):\n{gate_out}"
+                        if gate_out.startswith("NOT COMPILED"):
+                            # Declaring a module means editing its parent: let the task own those files.
+                            parents = {p for p in ("src/main.rs", "src/lib.rs") if (root / p).exists()}
+                            parents |= {str(pathlib.Path(o).parent / "mod.rs") for o in rust_orphans(root)
+                                        if pathlib.Path(o).parent.name != "src"}
+                            task["files_owned"] = sorted(set(task.get("files_owned") or []) | parents)
                         log_event(root, "gate_failed", {"id": task["id"], "stack": stack["id"]})
                         print(f"[forge] {task['id']} passed its verify but the project gate failed.", flush=True)
                 task_ar = None
