@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.16"
+__version__ = "0.5.17"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -1573,6 +1573,42 @@ def inherit_proof(parent: dict, children: list[dict]):
             children[-1][k] = parent[k]
 
 
+CHECK_ONLY = re.compile(r"^\s*(?:verify|check|confirm|validate|make sure|test that|run (?:the )?tests?)\b", re.I)
+
+
+def proof_text(task: dict) -> str:
+    parts = []
+    if task.get("must_route"):
+        parts.append("the server answers " + ", ".join(task["must_route"]))
+    if task.get("must_wire"):
+        parts.append("the program knows the commands " + ", ".join(task["must_wire"]))
+    if task.get("must_serve"):
+        parts.append("the server listens on $PORT")
+    if task.get("raise_above") is not None:
+        parts.append(f"more than {task['raise_above']} acceptance tests pass")
+    return "; ".join(parts)
+
+
+def merge_check_only(children: list[dict]) -> list[str]:
+    """A child that only checks changes nothing, so the proof it inherits as the last child can never pass, while
+    the children that change code pass without it. Fold it into the child before: its check joins that verify."""
+    dropped, i = [], 1
+    while i < len(children):
+        c, prev = children[i], children[i - 1]
+        if CHECK_ONLY.match(c.get("title") or ""):
+            v = (c.get("verify_cmd") or "").strip()
+            if v and v != "true" and v != prev.get("verify_cmd"):
+                prev["verify_cmd"] = f"{prev.get('verify_cmd') or 'true'} && {v}"
+            prev["files_owned"] = sorted(set(prev.get("files_owned") or []) | set(c.get("files_owned") or []))
+            for later in children[i + 1:]:
+                later["depends_on"] = [prev["id"] if d == c["id"] else d for d in later.get("depends_on") or []]
+            dropped.append(c["id"])
+            children.pop(i)
+        else:
+            i += 1
+    return dropped
+
+
 def split_task_recursively(root: pathlib.Path, api_url: str, model: str, task: dict, last_error: str, attempt_diff: str = "") -> list[dict]:
     contract = (forge_dir(root) / "CONTRACT.md").read_text(encoding="utf-8")
     sys_prompt = (
@@ -1581,12 +1617,16 @@ def split_task_recursively(root: pathlib.Path, api_url: str, model: str, task: d
         "Output ONLY a JSON array of sub-task objects, each with:\n"
         '  "id", "title", "description", "depends_on", "files_owned", "verify_cmd".\n'
         f'Use IDs "{task["id"]}.1", "{task["id"]}.2", etc. The first child inherits depends_on={task["depends_on"]}; '
-        "each subsequent child depends on the previous child. verify_cmd MUST terminate cleanly (never hang)."
+        "each subsequent child depends on the previous child. verify_cmd MUST terminate cleanly (never hang).\n"
+        "Every sub-task changes code. A sub-task that only verifies, checks or confirms is useless: checking is what "
+        "verify_cmd does. The LAST sub-task completes the parent's whole goal."
         + (f"\n{planner_lessons()}" if planner_lessons() else "")
     )
+    proof = proof_text(task)
     user_prompt = (
         f"Shared Contract:\n{contract[:4000]}\n\n"
-        f"Failed Task:\n{json.dumps(task, indent=2)}\n\n"
+        + (f"The last sub-task passes only when the real program shows this: {proof}. It must edit the files that make it true.\n\n" if proof else "")
+        + f"Failed Task:\n{json.dumps(task, indent=2)}\n\n"
         f"Last Verification Error:\n{last_error[:3000]}\n\n"
         f"What the worker wrote before rollback (find the root cause here):\n{attempt_diff[:3000] or '(nothing)'}\n\n"
         f"Tests: {TEST_RULE}\n\n"
@@ -1619,6 +1659,9 @@ def split_task_recursively(root: pathlib.Path, api_url: str, model: str, task: d
         })
         prev_id = cid
 
+    merged = merge_check_only(children)
+    if merged:
+        log_event(root, "split_check_only_merged", {"parent": task["id"], "ids": merged})
     log_event(root, "task_split", {"parent": task["id"], "children": [c["id"] for c in children], "dt_s": dt})
     append_progress(root, f"Split `{task['id']}` into `{', '.join(c['id'] for c in children)}` after failure.")
     if children:

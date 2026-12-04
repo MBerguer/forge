@@ -755,6 +755,19 @@ def test_gate_keeps_routes():
     return True
 results.append(("gate fails when a route that answered is gone", test_gate_keeps_routes()))
 
+
+def test_split_folds_check_only_children():
+    kids = [{"id": "R1.1", "title": "Register routes in main.rs", "verify_cmd": "cargo check", "files_owned": ["src/main.rs"], "depends_on": []},
+            {"id": "R1.2", "title": "Verify the server answers all routes", "verify_cmd": "cargo test", "files_owned": ["src/routes/mod.rs"], "depends_on": ["R1.1"]}]
+    assert lf.merge_check_only(kids) == ["R1.2"]
+    assert len(kids) == 1 and kids[0]["verify_cmd"] == "cargo check && cargo test" and "src/routes/mod.rs" in kids[0]["files_owned"]
+    parent = {"must_route": ["POST /calls"], "files_owned": []}
+    lf.inherit_proof(parent, kids)
+    assert kids[0]["must_route"] == ["POST /calls"]
+    assert "POST /calls" in lf.proof_text(parent)
+    return True
+results.append(("split folds check-only children so the proof lands on code", test_split_folds_check_only_children()))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

@@ -2,6 +2,12 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.17] - 2026-12-04
+
+### Fixed
+- A split puts the proof on a child that changes code. A child that only verifies or checks is folded into the child before it, and its check joins that child's verify. Before, the real-program proof (routes, wiring, a higher acceptance score) went to a last "verify" child that changed nothing and got blocked, while the children that edited code passed without proof.
+- The split prompt says every child changes code, the last child completes the parent's goal, and what the real program must show for it to pass.
+
 ## [0.5.16] - 2026-12-04
 
 ### Fixed
