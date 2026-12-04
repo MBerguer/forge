@@ -247,9 +247,15 @@ def _cli_data_dir():
     return _CLI_DIRS[key]
 
 
+# Tests often pass --data-dir self.data_dir. Every test case gets the same per-test dir run_cli uses.
+unittest.TestCase.data_dir = property(lambda self: _cli_data_dir())
+
+
 def run_cli(args="", input_text=None, timeout=60):
     if not CLI_CMD:
         raise RuntimeError("no cli_cmd in .forge/gate.json")
+    if isinstance(args, (list, tuple)):   # run_cli(["lead", "add", "--name", "Ann Lee"]) quotes each item
+        args = " ".join(shlex.quote(str(a)) for a in args)
     args = (args or "").strip()
     if _PROG and (args == _PROG or args.startswith(_PROG + " ")):
         args = args[len(_PROG):].lstrip()  # tests often repeat the program name: run_cli("app add x")

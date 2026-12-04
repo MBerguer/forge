@@ -682,6 +682,22 @@ def test_check_serves_expands_port():
     return True
 results.append(("check_serves expands $PORT in run_cmd", test_check_serves_expands_port()))
 
+
+def test_harness_accepts_list_args_and_data_dir():
+    import tempfile, json, subprocess, sys
+    d = pathlib.Path(tempfile.mkdtemp()); (d / ".forge").mkdir()
+    (d / ".forge" / "gate.json").write_text(json.dumps({"cli_cmd": "echo"}))
+    fq.install_harness(d)
+    code = ("import sys,unittest; sys.path.insert(0,'acceptance'); from _forge_harness import run_cli\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_x(self):\n"
+            "        rc,out=run_cli(['a b','--data-dir',self.data_dir]); assert rc==0 and 'a b' in out and 'forge-cli-' in out, out\n"
+            "unittest.main(argv=['x'])\n")
+    p = subprocess.run([sys.executable, "-c", code], cwd=str(d), capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+    return True
+results.append(("harness accepts list args and self.data_dir", test_harness_accepts_list_args_and_data_dir()))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

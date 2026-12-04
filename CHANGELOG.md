@@ -2,6 +2,12 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.12] - 2026-12-03
+
+### Fixed
+- The acceptance harness accepts `run_cli` arguments as a list. It quotes each item. On a Rust run, 21 tests failed in the test code itself because they passed a list.
+- Every test case has `self.data_dir`, the same per-test folder that `run_cli` uses. 13 tests read it and failed before they checked anything.
+
 ## [0.5.11] - 2026-12-03
 
 ### Fixed
