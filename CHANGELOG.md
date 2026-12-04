@@ -2,6 +2,12 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.13] - 2026-12-04
+
+### Fixed
+- A fix round waits for the plan. With 0 tests passing and most feature tasks still pending, the Architect planned the same features again as fix tasks. A stall now counts once a test has passed, or once half the planned tasks were worked on. A command the tests call that the program does not know still starts a round at once.
+- A new fix round drops the pending tasks of earlier rounds. They were planned against code that changed since, and they piled up as duplicate work.
+
 ## [0.5.12] - 2026-12-03
 
 ### Fixed

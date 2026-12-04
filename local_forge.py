@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.12"
+__version__ = "0.5.13"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -1852,6 +1852,32 @@ def acceptance_stalled(hist: list[int], total: int, last_check: int, window: int
     return max(recent) <= recent[0] and recent[-1] < total
 
 
+PLAN_ID = re.compile(r"T\d+(?:\.\d+)*")
+
+
+def plan_reached(tasks: list[dict]) -> float:
+    """Share of the planned feature tasks (T1, T2, ...) that were worked on. Fix rounds (I, B) do not count."""
+    top = [t for t in tasks if re.fullmatch(r"T\d+", t["id"])]
+    return sum(t["status"] in ("done", "split", "blocked") for t in top) / len(top) if top else 1.0
+
+
+def stall_matters(hist: list[int], tasks: list[dict]) -> bool:
+    """0 passing while most features are not built yet is the plan working as planned. A fix round then only
+    duplicates the pending feature tasks. After the first test passes, or half the plan, a stall is real."""
+    return max(hist or [0]) > 0 or plan_reached(tasks) >= 0.5
+
+
+def drop_stale_rounds(tasks: list[dict], n: int) -> list[str]:
+    """Pending tasks of earlier fix rounds were planned against code that changed since. The new round replaces them."""
+    stale = [t["id"] for t in tasks if t["status"] == "pending" and re.match(r"I\d+-", t["id"])
+             and not t["id"].startswith(f"I{n}-")]
+    if stale:
+        tasks[:] = [t for t in tasks if t["id"] not in stale]
+        for t in tasks:
+            t["depends_on"] = [d for d in (t.get("depends_on") or []) if d not in stale]
+    return stale
+
+
 def failing_summary(out: str, limit: int = 3500) -> str:
     """The failing test names and the first line of each error, so the Architect sees the pattern."""
     lines, keep = (out or "").splitlines(), []
@@ -2139,6 +2165,9 @@ def integration_check(root: pathlib.Path, api_url: str, model: str, stack: dict,
         if new and faults["title"]:
             apply_faults(new[0], faults)
         if new:
+            stale = drop_stale_rounds(tasks, n)
+            if stale:
+                log_event(root, "stale_tasks_dropped", {"n": n, "ids": stale})
             # Run them next: everything still pending is built on top of a working entry point.
             at = next((i for i, t in enumerate(tasks) if t["status"] == "pending"), len(tasks))
             new[-1]["raise_above"] = ar_last_passed(state)
@@ -2461,7 +2490,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                     unwired_now = "" if any((t.get("must_wire") or t.get("must_serve")) and t["status"] == "pending"
                                             for t in tasks) else product_faults(root, ar.get("out", ""))["title"]
                     if checks < MAX_INTEGRATION_CHECKS and (unwired_now or (any(t["status"] == "pending" for t in tasks)
-                            and acceptance_stalled(hist, ar["total"], state.get("integration_at", 0)))):
+                            and acceptance_stalled(hist, ar["total"], state.get("integration_at", 0)) and stall_matters(hist, tasks))):
                         state["integration_checks"] = checks + 1
                         state["integration_at"] = len(hist)
                         try:

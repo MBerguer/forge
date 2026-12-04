@@ -698,6 +698,20 @@ def test_harness_accepts_list_args_and_data_dir():
     return True
 results.append(("harness accepts list args and self.data_dir", test_harness_accepts_list_args_and_data_dir()))
 
+
+def test_stall_and_stale_rounds():
+    plan = [{"id": f"T{i}", "status": "done" if i <= 3 else "pending", "depends_on": []} for i in range(1, 11)]
+    assert not lf.stall_matters([0, 0, 0, 0], plan)          # 3/10 built, 0 passing: features are still coming
+    assert lf.stall_matters([1, 1, 1, 1], plan)              # something passed and then stopped
+    plan2 = [dict(t, status="done") if int(t["id"][1:]) <= 5 else t for t in plan]
+    assert lf.stall_matters([0, 0, 0, 0], plan2)             # half the plan built and still 0
+    tasks = [{"id": "I1-T2", "status": "pending", "depends_on": []}, {"id": "I1-T1", "status": "done", "depends_on": []},
+             {"id": "I2-T1", "status": "pending", "depends_on": ["I1-T2"]}, {"id": "T4", "status": "pending", "depends_on": ["I1-T2"]}]
+    assert lf.drop_stale_rounds(tasks, 2) == ["I1-T2"]
+    assert [t["id"] for t in tasks] == ["I1-T1", "I2-T1", "T4"] and tasks[2]["depends_on"] == []
+    return True
+results.append(("stall waits for the plan; a new fix round drops stale ones", test_stall_and_stale_rounds()))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")
