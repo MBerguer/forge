@@ -796,6 +796,14 @@ def test_dash_now_status():
 results.append(("dashboard says what the run is doing now", test_dash_now_status()))
 
 
+def test_error_hints():
+    e = "error[E0277]: the trait bound `for<'a> Router<AppState>: tower_service::Service<IncomingStream<'a, TcpListener>>` is not satisfied"
+    assert "Router<()>" in lf.error_hints(e) and "KNOWN FIX" in lf.with_diagnosis(e, "logic")
+    assert lf.error_hints("plain test failure") == ""
+    return True
+results.append(("known fixes for repeated stack errors", test_error_hints()))
+
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

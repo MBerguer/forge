@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.18"
+__version__ = "0.5.19"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -955,9 +955,29 @@ def classify_failure(api_url: str, model: str, task: dict, err: str) -> str:
     return kind if kind in LLM_KINDS else "logic"
 
 
+ERROR_HINTS = [
+    (re.compile(r"Service<IncomingStream|Router<\w+>: .*Service<", re.S),
+     "axum::serve takes a Router with all state given. Build it with `.with_state(state)` and return `Router` "
+     "(that is Router<()>), never Router<AppState>. Then call `axum::serve(listener, app).await`. Do not wrap the router in a closure."),
+    (re.compile(r"Path segments must not start with `:`|Path segments must not start with \*"),
+     "axum 0.8 writes path parameters as `/calls/{id}`. The old `/:id` form panics at startup."),
+    (re.compile(r"the trait `Handler<_, _>` is not implemented|Handler<_, _>` is not satisfied"),
+     "An axum handler must be `async fn`, return something that implements IntoResponse, take State first and the body "
+     "extractor (Json, Form, String) last. Add `#[axum::debug_handler]` to see which argument is wrong."),
+    (re.compile(r"cannot be (shared|sent) between threads safely.*(rusqlite|Connection|RefCell)", re.S),
+     "rusqlite::Connection is not Sync. Keep it in `Arc<Mutex<Connection>>` in the state and lock it inside the handler."),
+]
+
+
+def error_hints(err: str) -> str:
+    """Known fixes for errors a small model keeps repeating. Each hint names the exact change."""
+    return "\n".join(f"KNOWN FIX: {h}" for rx, h in ERROR_HINTS if rx.search(err or ""))
+
+
 def with_diagnosis(err: str, kind: str | None = None) -> str:
     kind = kind or diagnose_failure(err)
-    return f"DIAGNOSIS: {kind}. {FAILURE_HINTS[kind]}\n\n{err}"
+    known = error_hints(err)
+    return f"DIAGNOSIS: {kind}. {FAILURE_HINTS[kind]}\n" + (f"{known}\n" if known else "") + f"\n{err}"
 
 
 def validate_plan_tasks(tasks: list[dict], stack_id: str = "generic") -> list[str]:
@@ -1746,6 +1766,8 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
         user_parts.append("## Dependency Code (read-only, written by earlier tasks)\n" + dep_context)
     if prior_error:
         user_parts.append(f"## Previous Attempt Failed — Fix This Exact Error\n```\n{prior_error[:3000]}\n```")
+        if error_hints(prior_error):
+            user_parts.append("## Known Fix For This Error\n" + error_hints(prior_error))
 
     messages = [
         {"role": "system", "content": sys_prompt},

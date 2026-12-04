@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.19] - 2026-12-04
+
+### Added
+- Known fixes for errors a small model repeats. When a failure matches one (axum `Router<AppState>` passed to `axum::serve`, axum 0.8 `/:id` paths, axum handler signatures, a rusqlite Connection shared across threads), the retry prompt, the split and the rewrite get the exact change to make. Before, T1.3 in a Rust run failed three times on the same axum error.
+
 ## [0.5.18] - 2026-12-04
 
 ### Added
