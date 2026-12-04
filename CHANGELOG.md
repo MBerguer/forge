@@ -2,6 +2,16 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.18] - 2026-12-04
+
+### Added
+- The dashboard shows what the run is doing right now, in one plain line: the task, the attempt, the minutes on it, and whether it waits for the local model or runs the verify. It also shows why the last try failed and warns when a task takes more than 45 minutes or the log stops moving.
+- Each `task_diagnosed` event carries `why`: the one failing line from the verify output.
+
+### Fixed
+- The walking skeleton T1 must serve on $PORT when the plan has a run command. Before, T1 passed with a stub server that never listened, and every later test failed on it.
+- A split child that owns only test files may also edit its siblings' files. Before, a test child failed again and again on code it was not allowed to change.
+
 ## [0.5.17] - 2026-12-04
 
 ### Fixed

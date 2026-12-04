@@ -27,8 +27,83 @@ import forge_telemetry as ft  # noqa: E402
 import forge_metrics as fm  # noqa: E402
 
 HISTORY_LEN = 1800  # about 1 hour at 2s
-STATE = {"snap": None, "metrics": None, "history": collections.deque(maxlen=HISTORY_LEN), "error": None}
+STATE = {"now": None, "snap": None, "metrics": None, "history": collections.deque(maxlen=HISTORY_LEN), "error": None}
 LOCK = threading.Lock()
+
+
+KIND_ES = {
+    "logic": "el test falla", "interface_mismatch": "el código no encaja con lo que espera otra parte",
+    "not_compiled": "no compila", "verify_broken": "el comando de verificación está roto",
+    "fake_pass": "pasó sin probar nada real", "not_serving": "el servidor no escucha en $PORT",
+    "not_routed": "el servidor no responde rutas que la tarea promete", "unwired": "hay comandos sin conectar al main",
+    "stuck": "mismo error sin cambios en el código", "timeout": "se pasó de tiempo",
+}
+
+
+def now_status(root: pathlib.Path, tasks: dict | None, run_log: pathlib.Path | None, now: float | None = None) -> dict:
+    """One plain sentence for a person: what the run is doing right now, for how long, and why the last try failed."""
+    now = now or time.time()
+    evs = []
+    ep = root / ".forge" / "events.jsonl"
+    if ep.exists():
+        for line in ep.read_text(encoding="utf-8", errors="ignore").splitlines()[-400:]:
+            try:
+                evs.append(json.loads(line))
+            except ValueError:
+                pass
+    ts = lambda e: dt.datetime.strptime(e["ts"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc).timestamp()
+    tl = tasks.get("tasks", []) if isinstance(tasks, dict) else (tasks or [])
+    byid = {t["id"]: t for t in tl if isinstance(t, dict) and "id" in t}
+    out = {"text": "", "task": None, "fail": None, "turn": None, "log_age": None, "warn": ""}
+    started = next((e for e in reversed(evs) if e.get("event") == "task_started"), None)
+    last = evs[-1] if evs else None
+    if last and last.get("event") in ("run_finished", "finished", "dag_finished"):
+        out["text"] = "La corrida terminó."
+        return out
+    if started:
+        tid = started["id"]
+        t = byid.get(tid, {})
+        since = now - ts(started)
+        mx = t.get("max_attempts", 3)
+        att = min(max(t.get("attempts") or 1, 1), mx)
+        out["task"] = {"id": tid, "title": started.get("title", ""), "attempt": att,
+                       "max": mx, "since_s": int(since)}
+        fails = [e for e in evs if e.get("event") == "task_diagnosed" and e.get("id") == tid]
+        if fails:
+            f = fails[-1]
+            out["fail"] = {"kind": f.get("kind"), "es": KIND_ES.get(f.get("kind"), f.get("kind")), "why": f.get("why", ""),
+                           "count": len(fails)}
+    if run_log and run_log.exists():
+        out["log_age"] = int(now - run_log.stat().st_mtime)
+        tail = run_log.read_text(encoding="utf-8", errors="ignore").splitlines()[-30:]
+        turn = next((l for l in reversed(tail) if "[worker:" in l and "turn=" in l), None)
+        if turn:
+            try:
+                out["turn"] = int(turn.split("turn=")[1].split()[0])
+            except (IndexError, ValueError):
+                pass
+        lastl = next((l.strip() for l in reversed(tail) if l.strip()), "")
+        if "[verify:" in lastl or "cmd=" in lastl:
+            doing = "corriendo la verificación"
+        elif "split" in lastl.lower():
+            doing = "partiendo la tarea en sub-tareas"
+        elif "acceptance" in lastl.lower():
+            doing = "corriendo los tests de aceptación"
+        else:
+            doing = f"esperando al modelo local (turno {out['turn'] + 1 if out['turn'] else 1})"
+    else:
+        doing = "arrancando"
+    tk = out["task"]
+    if tk:
+        mins = tk["since_s"] // 60
+        out["text"] = f"Trabajando en {tk['id']} · intento {tk['attempt']} de {tk['max']} · {mins} min en esta tarea · {doing}."
+        if mins >= 45:
+            out["warn"] = f"{tk['id']} lleva {mins} min. Si falla otra vez se parte en sub-tareas o se bloquea."
+    else:
+        out["text"] = f"Planificando · {doing}."
+    if out["log_age"] is not None and out["log_age"] > 900:
+        out["warn"] = f"No hay salida nueva hace {out['log_age'] // 60} min. Puede estar colgado."
+    return out
 
 
 def sample(root: pathlib.Path):
@@ -58,6 +133,7 @@ def sample(root: pathlib.Path):
         STATE["metrics"] = metrics
         STATE["history"].append(point)
         STATE["error"] = None
+        STATE["now"] = now_status(root, tasks, run_log)
 
 
 def sampler(root: pathlib.Path, interval: float):
@@ -86,6 +162,7 @@ def make_handler():
             if self.path.startswith("/api/state"):
                 with LOCK:
                     body = json.dumps({
+                        "now": STATE.get("now"),
                         "snap": STATE["snap"],
                         "metrics": STATE["metrics"],
                         "history": list(STATE["history"]),
@@ -123,6 +200,8 @@ header{display:flex;align-items:center;gap:16px;height:58px;flex:none;border-bot
 .tiles.idle .tile.llm .v{opacity:.4}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
 .grow{flex:1}
+.now{border:1px solid var(--hair2);border-left:3px solid var(--run);padding:8px 12px;margin:8px 0 0;font-size:13px;display:flex;flex-direction:column;gap:3px}
+.now .t2{color:var(--mut);font-size:12px} .now .w{color:var(--run);font-size:12px} .now .f{color:#ff8a8d;font-size:12px}
 .banner{display:none;border:1px solid var(--bad);color:#ff8a8d;padding:6px 12px;font-size:12px;margin:8px 0 0}
 
 main{flex:1;min-height:0;display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:0;padding:10px 0 14px}
@@ -253,6 +332,7 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font:11px/1.55 "SF Mono"
   <span class="mono dim" id="clock" style="font-size:11px;letter-spacing:.1em"></span>
 </header>
 <div class="banner" id="banner"></div>
+<div class="now" id="now"><div id="nowTxt">conectando…</div><div class="t2" id="nowTitle"></div><div class="f" id="nowFail"></div><div class="w" id="nowWarn"></div></div>
 
 <main>
   <!-- HERO -->
@@ -552,9 +632,18 @@ function renderTab(s,m){
   }
 }
 
+function renderNow(n){
+  if(!n) return;
+  $('nowTxt').textContent=n.text||'';
+  $('nowTitle').textContent=n.task? n.task.title : '';
+  $('nowFail').textContent=n.fail? `Último fallo (${n.fail.count} fallos en esta tarea en total): ${n.fail.es}${n.fail.why? ' · '+n.fail.why : ''}` : '';
+  $('nowWarn').textContent=n.warn||'';
+}
+
 function render(j){
   const s=j.snap, m=j.metrics, H=j.history||[];
   if(j.error){ $('banner').style.display='block'; $('banner').textContent='Error de muestreo: '+j.error; } else $('banner').style.display='none';
+  renderNow(j.now);
   if(!s||!m) return;
   $('proj').textContent=s.project.split('/').slice(-2).join('/');
   $('clock').textContent=new Date().toLocaleTimeString('es-AR');

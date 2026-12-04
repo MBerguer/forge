@@ -768,6 +768,34 @@ def test_split_folds_check_only_children():
     return True
 results.append(("split folds check-only children so the proof lands on code", test_split_folds_check_only_children()))
 
+def test_skeleton_must_serve_and_test_only_widen():
+    tasks = [{"id": "T1", "files_owned": []}, {"id": "T2", "files_owned": []}]
+    lf.mark_skeleton(tasks, "cargo run -- serve")
+    assert tasks[0].get("must_serve") and not tasks[1].get("must_serve")
+    lf.mark_skeleton(t2 := [{"id": "T1"}], "")
+    assert not t2[0].get("must_serve")
+    kids = [{"id": "a", "files_owned": ["src/server.rs"]}, {"id": "b", "files_owned": ["tests/integration_test.rs"]}]
+    assert lf.widen_test_only(kids) == ["b"] and "src/server.rs" in kids[1]["files_owned"]
+    assert lf.fail_line("running 1 test\nthread 'x' panicked at tests/a.rs:9\nerror: test failed, to rerun") .startswith("thread 'x' panicked")
+    return True
+results.append(("skeleton must serve, test-only child may fix code, failure reason line", test_skeleton_must_serve_and_test_only_widen()))
+
+
+def test_dash_now_status():
+    import tempfile, json, forge_dash as fd
+    d = pathlib.Path(tempfile.mkdtemp()); (d / ".forge").mkdir()
+    ev = [{"ts": "2026-12-04T11:00:00Z", "event": "task_started", "id": "T1.3", "title": "Integration test"},
+          {"ts": "2026-12-04T11:05:00Z", "event": "task_diagnosed", "id": "T1.3", "kind": "logic", "attempt": 1, "why": "panicked at x"}]
+    (d / ".forge" / "events.jsonl").write_text("\n".join(json.dumps(e) for e in ev))
+    log = d / ".forge" / "run.log"; log.write_text("  [worker:T1.3] turn=4 dt=3s\n")
+    now = __import__("datetime").datetime(2026, 12, 4, 11, 50, tzinfo=__import__("datetime").timezone.utc).timestamp()
+    n = fd.now_status(d, {"tasks": [{"id": "T1.3", "attempts": 2, "max_attempts": 3}]}, log, now=now)
+    assert "T1.3" in n["text"] and "intento 2 de 3" in n["text"] and "turno 5" in n["text"], n
+    assert n["fail"]["why"] == "panicked at x" and n["warn"]
+    return True
+results.append(("dashboard says what the run is doing now", test_dash_now_status()))
+
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

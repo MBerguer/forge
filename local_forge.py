@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.17"
+__version__ = "0.5.18"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -1222,6 +1222,7 @@ def run_plan(root: pathlib.Path, api_url: str, model: str, idea_text: str, stack
     (fdir / "SPEC.md").write_text(plan["spec_md"], encoding="utf-8")
     (fdir / "CONTRACT.md").write_text(plan["contract_md"], encoding="utf-8")
 
+    mark_skeleton(tasks, plan.get("run_cmd", ""))
     save_tasks(root, {"milestone": 1, "tasks": tasks})
     save_gate_fields(root, smoke_cmd=plan.get("smoke_cmd", ""), run_cmd=plan.get("run_cmd", ""), cli_cmd=plan.get("cli_cmd", ""))
     log_event(root, "plan_created", {"model": model, "dt_s": dt, "task_count": len(tasks), "usage": usage})
@@ -1573,6 +1574,39 @@ def inherit_proof(parent: dict, children: list[dict]):
             children[-1][k] = parent[k]
 
 
+TEST_PATH = re.compile(r"(^|/)tests?(/|_)|_test\.|\.test\.|(^|/)test_[^/]*$|_spec\.")
+
+
+def mark_skeleton(tasks: list[dict], run_cmd: str):
+    """The walking skeleton is done only when the real server listens on $PORT. Without that, a stub server passes
+    T1 and every later task builds on a program that never starts."""
+    if run_cmd.strip() and tasks:
+        tasks[0]["must_serve"] = True
+
+
+def widen_test_only(children: list[dict]) -> list[str]:
+    """A child that owns only test files cannot fix the code its test fails on, so it may edit its siblings' files."""
+    widened = []
+    for c in children:
+        own = c.get("files_owned") or []
+        if own and all(TEST_PATH.search(f) for f in own):
+            sib = {f for o in children if o is not c for f in (o.get("files_owned") or [])}
+            if sib - set(own):
+                c["files_owned"] = sorted(set(own) | sib)
+                widened.append(c["id"])
+    return widened
+
+
+FAIL_LINE = re.compile(r"error(\[E\d+\])?:|panicked|FAILED|failed|AssertionError|assert|Traceback|not found|refused", re.I)
+
+
+def fail_line(err: str) -> str:
+    """One line a person can read: why the last try failed."""
+    lines = [l.strip() for l in (err or "").splitlines() if l.strip()]
+    hit = next((l for l in lines if FAIL_LINE.search(l) and not l.startswith("error: test failed")), "")
+    return (hit or (lines[-1] if lines else ""))[:160]
+
+
 CHECK_ONLY = re.compile(r"^\s*(?:verify|check|confirm|validate|make sure|test that|run (?:the )?tests?)\b", re.I)
 
 
@@ -1662,6 +1696,9 @@ def split_task_recursively(root: pathlib.Path, api_url: str, model: str, task: d
     merged = merge_check_only(children)
     if merged:
         log_event(root, "split_check_only_merged", {"parent": task["id"], "ids": merged})
+    widened = widen_test_only(children)
+    if widened:
+        log_event(root, "split_test_only_widened", {"parent": task["id"], "ids": widened})
     log_event(root, "task_split", {"parent": task["id"], "children": [c["id"] for c in children], "dt_s": dt})
     append_progress(root, f"Split `{task['id']}` into `{', '.join(c['id'] for c in children)}` after failure.")
     if children:
@@ -2621,7 +2658,8 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                             cache[cur_ev[0]] = "logic"
                     kind = cache[cur_ev[0]]
                 task["last_diagnosis"] = kind
-                log_event(root, "task_diagnosed", {"id": task["id"], "kind": kind, "attempt": task["attempts"]})
+                log_event(root, "task_diagnosed", {"id": task["id"], "kind": kind, "attempt": task["attempts"],
+                                                    "why": fail_line(last_err)})
                 print(f"[forge] {task['id']} attempt {task['attempts']} failed verification. Diagnosis: {kind}", flush=True)
                 # Self-heal: a broken verify_cmd is fixed once by the Architect. It is not the worker's fault.
                 if kind in VERIFY_FAULTS and not task.get("verify_repaired"):
