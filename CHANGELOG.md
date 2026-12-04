@@ -2,6 +2,13 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.14] - 2026-12-04
+
+### Fixed
+- A task that says it adds a route ("POST /calls") passes only when the real server answers that route. Forge starts the server and calls each one. A 404 or 405 fails the task, and the task may then edit the router files. On a Rust run, 7 routes passed their tasks while the router only registered `/health` and `/analytics`, so every HTTP acceptance test got a 404.
+- A run starts with a route audit. Routes that finished tasks claimed but the server does not answer become the first task.
+- `async fn main` counts as an entry point.
+
 ## [0.5.13] - 2026-12-04
 
 ### Fixed

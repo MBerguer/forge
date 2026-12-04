@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.13"
+__version__ = "0.5.14"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -457,6 +457,35 @@ def build_cmd(root: pathlib.Path, stack: dict) -> str:
 ERROR_PATH = re.compile(r"(?:-->\s*|^|\s)((?:[\w.-]+/)*[\w.-]+\.(?:rs|go|py|js|ts|java))(?::\d+)", re.M)
 
 
+def audit_routes(root: pathlib.Path, state: dict) -> dict | None:
+    """Routes that finished tasks claimed must answer. When some do not, the first task registers them:
+    every later feature would be built on handlers that never run."""
+    tasks = state.get("tasks") or []
+    if any(t.get("must_route") and t["status"] in ("pending", "in_progress") for t in tasks):
+        return None
+    claimed = []
+    for t in tasks:
+        if t["status"] == "done":
+            claimed += [r for r in claimed_routes(t) if r not in claimed]
+    if not claimed:
+        return None
+    miss = unrouted(root, claimed[:20])
+    if not miss:
+        return None
+    files = router_files(root)
+    n = 1 + sum(1 for t in tasks if re.match(r"R\d+$", t["id"]))
+    task = {"id": f"R{n}", "title": "Register the routes that finished tasks built but the router never reaches",
+            "description": route_report(miss, files), "evidence": route_report(miss, files),
+            "must_route": [m.split(" ->")[0] for m in miss], "depends_on": [], "files_owned": files,
+            "verify_cmd": "true", "depth": 0, "status": "pending", "attempts": 0, "max_attempts": 3}
+    at = next((i for i, t in enumerate(tasks) if t["status"] == "pending"), len(tasks))
+    tasks.insert(at, task)
+    save_tasks(root, state)
+    log_event(root, "routes_unwired", {"id": task["id"], "routes": miss[:12]})
+    print(f"[forge] routes built but not registered: {', '.join(miss)}. Added {task['id']}.", flush=True)
+    return task
+
+
 def ensure_green_build(root: pathlib.Path, stack: dict, state: dict) -> dict | None:
     """The last commit must build and pass its own tests. When it does not, the first task is to fix the build,
     with the compiler output as evidence: every other task would fail on the same error."""
@@ -796,6 +825,7 @@ FAILURE_CLASSES = [
     ("fake_pass", re.compile(r"did not really run")),
     ("not_serving", re.compile(r"NOT SERVING:|did not listen on \$PORT")),
     ("not_compiled", re.compile(r"NOT COMPILED:")),
+    ("not_routed", re.compile(r"NOT ROUTED:")),
     ("unwired", re.compile(r"NOT WIRED:|unknown (?:sub)?command|invalid choice: '|No such command", re.I)),
     ("timeout", re.compile(r"TIMEOUT: command exceeded")),
     ("gate", re.compile(r"PROJECT GATE FAILED")),
@@ -822,13 +852,15 @@ FAILURE_HINTS = {
     "unwired": "The program does not know a command that the code defines. The entry point never reaches that code, "
                "often because two dispatchers exist and main calls the other one. Register the command in the dispatcher "
                "that main really calls, and delete the unused dispatcher. Building is not proof: run the real program.",
+    "not_routed": "The server does not answer a route this task adds. Register the handler in the router that main "
+                  "really starts, with the method and path shown. A handler that no route reaches never runs.",
     "not_compiled": "Some source files are not part of the build, so nothing in them is compiled or tested. "
                     "Declare each module in its parent file. Building is not proof while a file is left out.",
     "stuck": "The same error came back after the code changed, so the code is not the cause. The verify command or "
              "the environment is wrong (bad path, wrong directory, wrong test name, missing setup). Fix the command.",
 }
 VERIFY_FAULTS = {"fake_pass", "timeout", "verify_broken", "stuck"}   # remedy: repair the verify_cmd
-NO_SPLIT = {"missing_dependency", "interface_mismatch", "gate", "stuck", "unwired", "not_serving", "not_compiled"}  # remedy: rewrite, skip the split
+NO_SPLIT = {"missing_dependency", "interface_mismatch", "gate", "stuck", "unwired", "not_serving", "not_compiled", "not_routed"}  # remedy: rewrite, skip the split
 LLM_KINDS = ("logic", "verify_broken", "missing_dependency", "interface_mismatch")
 
 
@@ -1517,7 +1549,7 @@ def inherit_proof(parent: dict, children: list[dict]):
             c["evidence"] = parent["evidence"]
         if parent.get("must_wire") or parent.get("must_serve"):
             c["files_owned"] = sorted(set(c.get("files_owned") or []) | set(parent.get("files_owned") or []))
-    for k in ("must_wire", "must_serve", "raise_above"):
+    for k in ("must_wire", "must_serve", "must_route", "raise_above"):
         if parent.get(k) is not None and parent.get(k) != []:
             children[-1][k] = parent[k]
 
@@ -1919,7 +1951,7 @@ def probe_product(root: pathlib.Path, limit: int = 6) -> str:
 UNKNOWN_CMD = re.compile(r"unknown (?:sub)?command:?\s*[\"'`]?([\w-]+)|invalid choice: '([\w-]+)'|No such command:?\s*[\"']?([\w-]+)", re.I)
 SRC_EXTS = {".go", ".py", ".js", ".mjs", ".cjs", ".ts", ".rs", ".rb", ".java", ".kt", ".cs", ".php"}
 SKIP_DIRS = {"acceptance", ".forge", ".git", "node_modules", "vendor", "target", "dist", "build", "__pycache__", ".venv", "venv"}
-MAIN_MARK = re.compile(r"^func main\(|^if __name__ == .__main__.|^fn main\(|static void main\(|^#!/usr/bin/env node", re.M)
+MAIN_MARK = re.compile(r"^func main\(|^if __name__ == .__main__.|^(?:async )?fn main\(|static void main\(|^#!/usr/bin/env node", re.M)
 
 
 def unwired_commands(text: str) -> list[str]:
@@ -2020,6 +2052,83 @@ def check_wired(root: pathlib.Path, commands: list[str], timeout: int = 60) -> s
         if name in unwired_commands(out):
             return f"NOT WIRED: `{cli} {name}` says the command is unknown:\n{(out or '').strip()[:600]}"
     return None
+
+
+ROUTE_CLAIM = re.compile(r"\b(GET|POST|PUT|PATCH|DELETE)\s+`?(/[A-Za-z0-9_/\-]*)(?![A-Za-z0-9_{:<\[/\-])")
+ROUTER_MARK = re.compile(r"Router::new|\.route\(|HandleFunc|\bmux\.Handle|\b(?:app|router)\.(?:get|post|put|patch|delete)\(|@app\.(?:get|post|route)")
+
+
+def claimed_routes(task: dict) -> list[str]:
+    """Routes a task says it adds ("POST /calls"). Paths with parameters are left out: a 404 there can be correct."""
+    text = f"{task.get('title', '')}\n{task.get('description', '')}"
+    out = []
+    for m, p in ROUTE_CLAIM.findall(text):
+        r = f"{m} {p.rstrip('/') or '/'}"
+        if r not in out:
+            out.append(r)
+    return out[:12]
+
+
+def router_files(root: pathlib.Path) -> list[str]:
+    """Files that build the router or start the program: where a route gets registered."""
+    out = []
+    for f, rel in _source_files(root):
+        t = f.read_text(encoding="utf-8", errors="ignore")
+        if re.search(r"(^|/)tests?(/|_)|_test\.|\.test\.", str(rel)):
+            continue
+        if ROUTER_MARK.search(t) or MAIN_MARK.search(t):
+            out.append(str(rel))
+    return out[:6]
+
+
+def unrouted(root: pathlib.Path, routes: list[str], timeout: int = 90) -> list[str] | None:
+    """Starts run_cmd and calls each route. A route the server answers with 404 or 405 is not registered.
+    None when the server does not start (check_serves reports that)."""
+    run = load_gate(root).get("run_cmd", "")
+    if not run or not routes:
+        return [] if routes is not None else None
+    d = tempfile.mkdtemp(prefix="forge-route-")
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]
+    proc = subprocess.Popen(run, shell=True, cwd=str(root), env={**fq.bin_env(root), "PORT": str(port), "DATA_DIR": d, "DB_PATH": f"{d}/app.db"},
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        end = time.time() + timeout
+        while True:
+            if proc.poll() is not None or time.time() > end:
+                return None
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    break
+            except OSError:
+                time.sleep(0.5)
+        miss = []
+        for r in routes:
+            method, path = r.split(" ", 1)
+            data = None if method in ("GET", "DELETE") else b"{}"
+            req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method=method,
+                                         headers={"Content-Type": "application/json"} if data else {})
+            try:
+                urllib.request.urlopen(req, timeout=10).close()
+            except urllib.error.HTTPError as e:
+                if e.code in (404, 405):
+                    miss.append(f"{r} -> {e.code}")
+            except OSError:
+                pass
+        return miss
+    finally:
+        try:
+            os.killpg(proc.pid, 9)
+        except OSError:
+            pass
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def route_report(miss: list[str], files: list[str]) -> str:
+    return (f"NOT ROUTED: the server answers 404 or 405 for {', '.join(miss)}. The handler code may exist, but the "
+            f"router that main starts never registers it. Register each route in the router (look in {', '.join(files) or 'main'}). "
+            "Building is not proof: the real server must answer these routes.")
 
 
 def check_serves(root: pathlib.Path, timeout: int = 90) -> str | None:
@@ -2249,6 +2358,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
             print("[forge] the tree had uncommitted edits from an earlier run; reset to the last commit", flush=True)
         state = load_tasks(root)
         ensure_green_build(root, stack, state)
+        audit_routes(root, state)
         save_tasks(root, state)
 
         deadline = time.time() + max_hours * 3600.0
@@ -2393,6 +2503,15 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                         print(f"[forge] {task['id']} passed its verify but the server does not listen on $PORT.", flush=True)
                     else:
                         save_gate_fields(root, serves="yes")
+                routes = task.get("must_route") or claimed_routes(task)
+                if passed and routes and load_gate(root).get("run_cmd"):
+                    miss = unrouted(root, routes)
+                    if miss:
+                        files = router_files(root)
+                        task["files_owned"] = sorted(set(task.get("files_owned") or []) | set(files))
+                        passed, last_err = False, route_report(miss, files)
+                        log_event(root, "not_routed", {"id": task["id"], "routes": miss[:8]})
+                        print(f"[forge] {task['id']} passed its verify but the server does not answer {', '.join(miss)}.", flush=True)
                 if passed:
                     # The node passed its own verify. The project gate checks that it did not break the rest.
                     gate_ok, gate_out = run_gate(root, stack)

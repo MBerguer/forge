@@ -712,6 +712,20 @@ def test_stall_and_stale_rounds():
     return True
 results.append(("stall waits for the plan; a new fix round drops stale ones", test_stall_and_stale_rounds()))
 
+
+def test_routes_claimed_and_checked():
+    import tempfile, json
+    t = {"title": "Implement POST /calls webhook and GET /outbox", "description": "Also GET /calls/{id} and `PATCH /ros/:id`, POST /sms."}
+    assert lf.claimed_routes(t) == ["POST /calls", "GET /outbox", "POST /sms"], lf.claimed_routes(t)
+    d = pathlib.Path(tempfile.mkdtemp()); (d / ".forge").mkdir(); (d / "www").mkdir(); (d / "www" / "here").write_text("x")
+    (d / ".forge" / "gate.json").write_text(json.dumps({"run_cmd": "python3 -m http.server --bind 127.0.0.1 --directory www $PORT"}))
+    miss = lf.unrouted(d, ["GET /here", "GET /missing"], timeout=20)
+    assert miss == ["GET /missing -> 404"], miss
+    assert lf.match_failure(lf.route_report(miss, ["src/main.rs"])) == "not_routed"
+    assert lf.MAIN_MARK.search("#[tokio::main]\nasync fn main() {}")
+    return True
+results.append(("routes a task claims must answer on the real server", test_routes_claimed_and_checked()))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")
