@@ -741,6 +741,20 @@ def test_runtime_files_leave_git():
     return True
 results.append(("forge runtime files leave git, tasks.json stays", test_runtime_files_leave_git()))
 
+
+def test_gate_keeps_routes():
+    import tempfile, json
+    d = pathlib.Path(tempfile.mkdtemp()); (d / ".forge").mkdir(); (d / "www").mkdir(); (d / "www" / "a").write_text("x")
+    (d / ".forge" / "gate.json").write_text(json.dumps({"run_cmd": "python3 -m http.server --bind 127.0.0.1 --directory www $PORT"}))
+    lf.mark_routed(d, ["GET /a"])
+    ok, _ = lf.run_gate(d, {"id": "none", "gate": []})
+    assert ok
+    (d / "www" / "a").unlink()
+    ok, out = lf.run_gate(d, {"id": "none", "gate": []})
+    assert not ok and "NOT ROUTED" in out and "GET /a" in out, out
+    return True
+results.append(("gate fails when a route that answered is gone", test_gate_keeps_routes()))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

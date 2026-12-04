@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.15"
+__version__ = "0.5.16"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -447,6 +447,10 @@ def run_gate(root: pathlib.Path, stack: dict, include_smoke: bool = False) -> tu
         miss = check_serves(root)
     if miss:   # a command that was wired, or a server that listened on $PORT, broke again
         return False, miss
+    routed = [r for r in load_gate(root).get("routed", "").split("|") if r]
+    lost = unrouted(root, routed) if routed else None
+    if lost:   # a route that answered before is gone: some edit dropped it from the router
+        return False, route_report(lost, router_files(root)) + " These routes answered before this change."
     return True, ""
 
 
@@ -470,6 +474,11 @@ def audit_routes(root: pathlib.Path, state: dict) -> dict | None:
     if not claimed:
         return None
     miss = unrouted(root, claimed[:20])
+    if miss is None:
+        return None
+    answered = [r for r in claimed[:20] if not any(m.startswith(r + " ->") for m in miss)]
+    if answered:
+        mark_routed(root, answered)
     if not miss:
         return None
     files = router_files(root)
@@ -2135,6 +2144,12 @@ def unrouted(root: pathlib.Path, routes: list[str], timeout: int = 90) -> list[s
         shutil.rmtree(d, ignore_errors=True)
 
 
+def mark_routed(root: pathlib.Path, routes: list[str]):
+    """Routes the real server answered. From then on the gate checks they still answer."""
+    have = [r for r in load_gate(root).get("routed", "").split("|") if r]
+    save_gate_fields(root, routed="|".join(dict.fromkeys(have + list(routes))))
+
+
 def route_report(miss: list[str], files: list[str]) -> str:
     return (f"NOT ROUTED: the server answers 404 or 405 for {', '.join(miss)}. The handler code may exist, but the "
             f"router that main starts never registers it. Register each route in the router (look in {', '.join(files) or 'main'}). "
@@ -2516,6 +2531,8 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 routes = task.get("must_route") or claimed_routes(task)
                 if passed and routes and load_gate(root).get("run_cmd"):
                     miss = unrouted(root, routes)
+                    if miss is not None and not miss:
+                        mark_routed(root, routes)
                     if miss:
                         files = router_files(root)
                         task["files_owned"] = sorted(set(task.get("files_owned") or []) | set(files))

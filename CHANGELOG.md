@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.16] - 2026-12-04
+
+### Fixed
+- A route that answered once must keep answering. Forge saves each route the real server answered, and the project gate fails when one returns 404 or 405 again. On a Rust run, a later task dropped `/analytics` from the router and nothing noticed.
+
 ## [0.5.15] - 2026-12-04
 
 ### Fixed
