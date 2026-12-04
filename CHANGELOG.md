@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.15] - 2026-12-04
+
+### Fixed
+- Forge runtime files stay out of the project's git: `supervisor.json`, `forge.lock`, the run logs and `events.jsonl`. Forge stops tracking them at run start. When they were tracked, a checkout during a run put back an old `supervisor.json`, and `local-forge ps` reported a live run as dead.
+
 ## [0.5.14] - 2026-12-04
 
 ### Fixed

@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.14"
+__version__ = "0.5.15"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -615,15 +615,25 @@ BUILD_OUTPUT = {"rust": ["target/"], "node": ["node_modules/", "dist/"], "node-t
                 "python": ["__pycache__/", ".venv/", ".pytest_cache/", "*.pyc"], "go": [], "java": ["target/", "build/"]}
 
 
+FORGE_RUNTIME = [".forge/events.jsonl", ".forge/supervisor.json", ".forge/forge.lock", ".forge/*.log", ".forge/*.tmp"]
+
+
 def ensure_ignores(root: pathlib.Path, stack_id: str) -> list[str]:
     """Build output never goes into git. Tracked build files make every stash, rollback and commit fragile."""
-    want = [".DS_Store", "node_modules/", "__pycache__/", ".forge/events.jsonl", *BUILD_OUTPUT.get(stack_id, [])]
+    want = [".DS_Store", "node_modules/", "__pycache__/", *FORGE_RUNTIME, *BUILD_OUTPUT.get(stack_id, [])]
     gi = root / ".gitignore"
     have = gi.read_text(encoding="utf-8").splitlines() if gi.exists() else []
     add = [w for w in dict.fromkeys(want) if w not in have]
     if add:
         gi.write_text("\n".join([*have, *add]).strip() + "\n", encoding="utf-8")
     untracked = []
+    # Runtime state changes every second. Tracked, a checkout or stash by anyone puts back an old copy:
+    # an old supervisor.json made `ps` report a live run as dead.
+    for pat in FORGE_RUNTIME:
+        _, out, _ = run_sh(f"git ls-files -- '{pat}'", root)
+        for f in out.split():
+            run_sh(f"git rm -q --cached -- '{f}'", root)
+            untracked.append(f)
     for d in BUILD_OUTPUT.get(stack_id, []):
         if d.endswith("/"):
             _, out, _ = run_sh(f"git ls-files -- '{d}' | head -1", root)
@@ -632,7 +642,7 @@ def ensure_ignores(root: pathlib.Path, stack_id: str) -> list[str]:
                 untracked.append(d)
     if add or untracked:
         run_sh("git add .gitignore", root)
-        run_sh("git commit -q -m 'chore: keep build output out of git'", root)
+        run_sh("git commit -q -m 'chore: keep build output and forge runtime files out of git'", root)
     return untracked
 
 

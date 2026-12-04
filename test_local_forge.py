@@ -726,6 +726,21 @@ def test_routes_claimed_and_checked():
     return True
 results.append(("routes a task claims must answer on the real server", test_routes_claimed_and_checked()))
 
+
+def test_runtime_files_leave_git():
+    import tempfile
+    d = pathlib.Path(tempfile.mkdtemp()); (d / ".forge").mkdir()
+    lf.run_sh("git init -q && git config user.email t@t && git config user.name t", d)
+    for f in ("supervisor.json", "run-sup-01.log", "forge.lock", "tasks.json"):
+        (d / ".forge" / f).write_text("{}")
+    lf.run_sh("git add -A && git commit -qm init", d)
+    lf.ensure_ignores(d, "rust")
+    _, out, _ = lf.run_sh("git ls-files .forge", d)
+    assert out.split() == [".forge/tasks.json"], out
+    assert (d / ".forge" / "supervisor.json").exists()
+    return True
+results.append(("forge runtime files leave git, tasks.json stays", test_runtime_files_leave_git()))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")
