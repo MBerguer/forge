@@ -14,6 +14,7 @@ All notable changes to forge. The format follows [Keep a Changelog](https://keep
 - The `investigated` event, and a line on the dashboard with the lead.
 
 ### Fixed
+- `local-forge resume <project> --hours N` gives a finished run N more hours. Before, a run whose budget was used came back with 0.5 h.
 - The dashboard says the run is over when the supervisor finished or stopped it.
 
 ## [0.5.19] - 2026-12-04

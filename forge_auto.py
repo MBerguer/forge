@@ -470,6 +470,8 @@ def cmd_resume(args) -> int:
         lf.save_tasks(project, state)
     auto = read_json(project / ".forge" / "auto.json", {})
     hours = max(0.5, (sup.get("deadline_ts", 0) - time.time()) / 3600) if sup.get("deadline_ts") else auto.get("hours", DEFAULT_HOURS)
+    if getattr(args, "hours", None):
+        hours = float(args.hours)   # more time for a run whose budget is used
     if not pid_alive(sup.get("dash_pid")):
         start_dashboard(project)
     cmd = [sys.executable, str(LF_PATH), "supervise", "--dir", str(project), "--hours", f"{hours:.2f}"]
@@ -783,6 +785,7 @@ def add_commands(sub):
 
     p = sub.add_parser("resume", help="Restart a stopped or dead project with its remaining budget")
     p.add_argument("project")
+    p.add_argument("--hours", type=float, help="Give it this many hours from now (for a run whose budget is used)")
     p.set_defaults(auto_handler=cmd_resume)
 
     p = sub.add_parser("doctor", help="Check LLM server, toolchain, git and disk")
