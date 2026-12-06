@@ -864,6 +864,28 @@ def test_database_files_leave_git():
 results.append(("database files leave git and stay on disk", test_database_files_leave_git()))
 
 
+def test_owned_file_on_request_and_fake_store():
+    import tempfile
+    d = pathlib.Path(tempfile.mkdtemp())
+    (d / "src").mkdir(); (d / "src/db.rs").write_text("pub fn open() {}\n")
+    owned = {"src/server.rs"}
+    lf.WANTED[id(owned)] = set()
+    r1 = lf.exec_tool(d, "write_file", {"path": "src/db.rs", "content": "x"}, allowed=owned)
+    assert r1.startswith("ERROR") and "in-memory" in r1
+    r2 = lf.exec_tool(d, "write_file", {"path": "src/db.rs", "content": "pub fn open() {}"}, allowed=owned)
+    assert r2.startswith("Wrote") and "src/db.rs" in owned
+    lf.exec_tool(d, "write_file", {"path": "tests/a_test.rs", "content": "x"}, allowed=owned)
+    assert lf.exec_tool(d, "write_file", {"path": "tests/a_test.rs", "content": "x"}, allowed=owned).startswith("ERROR")
+    code = "fn a(){ Connection::open_in_memory(); }\n#[cfg(test)]\nmod t { fn b(){ Connection::open_in_memory(); } }\n"
+    assert lf.fake_store_lines("src/server.rs", code) == [1]
+    assert lf.fake_store_lines("tests/x.rs", code) == []
+    w = lf.exec_tool(d, "write_file", {"path": "src/server.rs", "content": code}, allowed=owned)
+    assert "WARNING: src/server.rs line 1" in w
+    assert any("in-memory store" in h["text"] for h in lf.find_stubs(d))
+    return True
+results.append(("a product file asked for twice is granted, in-memory stores are flagged", test_owned_file_on_request_and_fake_store()))
+
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

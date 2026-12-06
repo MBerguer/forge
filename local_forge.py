@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.26"
+__version__ = "0.5.27"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -679,6 +679,32 @@ def list_project_files(root: pathlib.Path, limit: int = 120) -> list[str]:
     return files
 
 
+WANTED: dict[int, set[str]] = {}
+FAKE_STORE_RX = re.compile(r"open_in_memory\(|[\"']:memory:[\"']|sqlite::memory:|sqlite:///:memory:")
+
+
+def fake_store_lines(rel: str, text: str) -> list[int]:
+    """Lines where product code keeps its data in memory. Test code may, the product must use the real file."""
+    if TEST_PATH.search(rel):
+        return []
+    hits = []
+    for i, line in enumerate(text.splitlines(), 1):
+        if re.match(r"\s*#\[cfg\(test\)\]", line):
+            break
+        if FAKE_STORE_RX.search(line):
+            hits.append(i)
+    return hits
+
+
+def fake_store_warning(rel: str, text: str) -> str:
+    hits = fake_store_lines(rel, text)
+    if not hits:
+        return ""
+    return (f"\nWARNING: {rel} line {', '.join(map(str, hits[:5]))} opens an in-memory database in product code. "
+            "Data is lost when the program exits, so every later command sees an empty store. "
+            "Open the real database file (DATA_DIR / DB_PATH) through the project's db module.")
+
+
 def exec_tool(root: pathlib.Path, name: str, args: dict, allowed: set[str] | None = None) -> str:
     try:
         if name == "write_file":
@@ -688,10 +714,18 @@ def exec_tool(root: pathlib.Path, name: str, args: dict, allowed: set[str] | Non
                 return "ERROR: acceptance/ belongs to the QA role. Fix the product so the tests pass."
             if allowed and rel not in allowed:
                 # Ownership keeps workers from editing other tasks' code or tests to make their own check pass.
-                return f"ERROR: {rel} is outside this task's files_owned ({', '.join(sorted(allowed))}). Edit only those files."
+                # A product file the worker asks for twice is real need: the gate still guards what it already does.
+                if p.exists() and not TEST_PATH.search(rel) and rel in WANTED.setdefault(id(allowed), set()):
+                    allowed.add(rel)
+                else:
+                    WANTED.setdefault(id(allowed), set()).add(rel)
+                    return (f"ERROR: {rel} is outside this task's files_owned ({', '.join(sorted(allowed))}). "
+                            "Do not fake what that file should give you (no in-memory database, no copied code). "
+                            "Read it and use what it exports. If the fix really belongs in that file, "
+                            "write it again with the same path and forge will give it to you.")
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(args["content"], encoding="utf-8")
-            return f"Wrote {args['path']} ({len(args['content'])} bytes)"
+            return f"Wrote {args['path']} ({len(args['content'])} bytes)" + fake_store_warning(rel, args["content"])
         if name == "read_file":
             p = safe_path(root, args["path"])
             if not p.exists():
@@ -1116,7 +1150,10 @@ def find_stubs(root: pathlib.Path, limit: int = 8) -> list[dict]:
     for f, rel in _source_files(root):
         if re.search(r"(^|/)tests?(/|_)|_test\.|\.test\.|(^|/)test_", str(rel)):
             continue
-        for i, line in enumerate(f.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+        text = f.read_text(encoding="utf-8", errors="ignore")
+        for i in fake_store_lines(str(rel), text):
+            hits.append({"file": str(rel), "line": i, "text": text.splitlines()[i - 1].strip() + "  (in-memory store: data is lost on exit)"})
+        for i, line in enumerate(text.splitlines(), 1):
             if STUB_RX.search(line):
                 hits.append({"file": str(rel), "line": i, "text": line.strip()})
                 if len(hits) >= limit:
@@ -2008,6 +2045,7 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
         {"role": "user", "content": "\n\n".join(user_parts)},
     ]
     owned = {str(pathlib.PurePosixPath(f)) for f in (task.get("files_owned") or [])}
+    WANTED[id(owned)] = set()
 
     written: set[str] = set()
     cause_lines = list(task.get("investigation_targets") or [])
@@ -2040,6 +2078,11 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
                 if fn["name"] == "write_file" and res.startswith("ERROR"):
                     print(f"  [worker:{task['id']}] write refused: {res[:200]}", flush=True)
                 if fn["name"] == "write_file" and res.startswith("Wrote"):
+                    if owned and set(owned) - set(task.get("files_owned") or []):
+                        task["files_owned"] = sorted(owned)
+                        print(f"  [worker:{task['id']}] files_owned widened on request: {args.get('path')}", flush=True)
+                    if "WARNING:" in res:
+                        print(f"  [worker:{task['id']}] {res.split('WARNING:', 1)[1][:160].strip()}", flush=True)
                     wrote = True
                     written.add(str(pathlib.PurePosixPath(args.get("path", ""))).lstrip("./"))
             messages.append({"role": "tool", "tool_call_id": tc["id"], "name": fn["name"], "content": res})

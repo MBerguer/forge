@@ -2,6 +2,12 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.27] - 2026-12-06
+
+### Fixed
+- A worker that needed a product file it did not own faked it with an in-memory database. Now a product file asked for twice is granted, and the refusal tells the worker to use what the file exports.
+- Product code that opens an in-memory database gets a warning on write and shows up as a stub in the investigation. Test code and `#[cfg(test)]` blocks may still use one.
+
 ## [0.5.26] - 2026-12-06
 
 ### Fixed
