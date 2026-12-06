@@ -2,6 +2,12 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.24] - 2026-12-06
+
+### Fixed
+- The cause-line guard checks the lines found before the worker's edit. Before, it checked the lines of the fresh investigation, which exist by definition, so it said "unchanged" after the worker had changed the line and sent it back for nothing.
+- The run log shows when a write is refused (for example a file outside files_owned).
+
 ## [0.5.23] - 2026-12-06
 
 ### Added

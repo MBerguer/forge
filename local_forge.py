@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.23"
+__version__ = "0.5.24"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -2005,6 +2005,7 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
     owned = {str(pathlib.PurePosixPath(f)) for f in (task.get("files_owned") or [])}
 
     written: set[str] = set()
+    cause_lines = list(task.get("investigation_targets") or [])
     for turn in range(1, 9):
         msg, finish, usage, dt = call_llm(api_url, model, messages, tools=WORKER_TOOLS, max_tokens=8192)
         tcs = msg.get("tool_calls") or []
@@ -2031,6 +2032,8 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
                 res = f"ERROR parsing JSON args: {e}"
             else:
                 res = exec_tool(root, fn["name"], args, allowed=owned)
+                if fn["name"] == "write_file" and res.startswith("ERROR"):
+                    print(f"  [worker:{task['id']}] write refused: {res[:200]}", flush=True)
                 if fn["name"] == "write_file" and res.startswith("Wrote"):
                     wrote = True
                     written.add(str(pathlib.PurePosixPath(args.get("path", ""))).lstrip("./"))
@@ -2048,8 +2051,9 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
             inv = investigate(root, vcomb, limit=2500)
             if not inv["text"]:
                 inv = investigate_runtime(root, task, probe=False)
-            targets = inv["targets"] or task.get("investigation_targets") or []
-            left = untouched_targets(root, targets)
+            # Check the cause lines found BEFORE this edit. A fresh investigation names lines that exist by definition.
+            left = untouched_targets(root, cause_lines)
+            cause_lines = inv["targets"] or cause_lines
             if left:
                 note += "\n\n" + target_nudge(left)
                 print(f"  [worker:{task['id']}] cause line still unchanged: {left[0]['file']}:{left[0]['line']}", flush=True)
