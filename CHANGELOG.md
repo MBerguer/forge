@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.22] - 2026-12-06
+
+### Added
+- Runtime investigation for a failure with no compiler error, such as a test that fails because nothing answers. It starts the real program the way the tests do, and shows why it stops (for example `unable to open database file: ./dealerline.db/dealerline.db`), with the code around the line that prints that message. It also lists lines in product code that are still stubs (`Stub: in production this would be...`, `todo!()`, `NOT_IMPLEMENTED`). The cause-line guard uses those lines too.
+
 ## [0.5.21] - 2026-12-06
 
 ### Added

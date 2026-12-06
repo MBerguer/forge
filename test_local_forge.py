@@ -827,6 +827,21 @@ def test_investigate_follows_the_type():
 results.append(("investigation follows the error to the line that makes the wrong type", test_investigate_follows_the_type()))
 
 
+def test_investigate_runtime_finds_stubs():
+    import tempfile
+    d = pathlib.Path(tempfile.mkdtemp()); (d / "src").mkdir(); (d / "tests").mkdir()
+    (d / "src" / "server.rs").write_text("pub async fn serve() {\n    // Stub: in production this would be axum::serve(l, app).await\n    drop(app);\n}\n")
+    (d / "tests" / "it.rs").write_text("// stub client for the test\n")
+    inv = lf.investigate_runtime(d, {"id": "x"}, probe=False)
+    assert inv["targets"] == [{"file": "src/server.rs", "line": 2, "text": "// Stub: in production this would be axum::serve(l, app).await"}], inv
+    assert "STUBS LEFT" in inv["text"] and inv["files"] == ["src/server.rs"]
+    assert lf.investigate_runtime(d, {"id": "x"}, probe=False)["text"]
+    (d / "src" / "server.rs").write_text("pub async fn serve() { axum::serve(l, app).await }\n")
+    assert lf.investigate_runtime(d, {"id": "x"}, probe=False)["text"] == ""
+    return True
+results.append(("runtime investigation finds stubs the test depends on", test_investigate_runtime_finds_stubs()))
+
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.21"
+__version__ = "0.5.22"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -1102,6 +1102,60 @@ def investigate(root: pathlib.Path, err: str, limit: int = 3500) -> dict:
     return {"text": text[:limit], "files": sorted(files), "targets": targets if tm else []}
 
 
+STUB_RX = re.compile(r"\bstub\b|placeholder|todo!\(|unimplemented!\(|NOT_IMPLEMENTED|NotImplemented|not implemented|"
+                     r"in production this would|panic\(\"(?:todo|not implemented)", re.I)
+
+
+def find_stubs(root: pathlib.Path, limit: int = 8) -> list[dict]:
+    """Lines in product code that say the real work is still missing."""
+    hits = []
+    for f, rel in _source_files(root):
+        if re.search(r"(^|/)tests?(/|_)|_test\.|\.test\.|(^|/)test_", str(rel)):
+            continue
+        for i, line in enumerate(f.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+            if STUB_RX.search(line):
+                hits.append({"file": str(rel), "line": i, "text": line.strip()})
+                if len(hits) >= limit:
+                    return hits
+    return hits
+
+
+def investigate_runtime(root: pathlib.Path, task: dict, probe: bool = True) -> dict:
+    """A test fails with no compiler error: start the real program and look for code left as a stub."""
+    out, files, targets = [], set(), []
+    if probe and (task.get("must_serve") or task.get("must_route")):
+        msg = check_serves(root, timeout=40)
+        if msg:
+            head, _, body = msg.partition("\n")
+            keep = [l for l in body.splitlines() if l.strip() and not re.match(r"\s*(warning|\||-->|=|\d+\s*\||Compiling|Finished|Running|\^)", l)
+                    and not l.startswith(" ")]
+            out.append("RUNNING THE PROGRAM: " + head + ("\n" + "\n".join(keep[-8:]) if keep else ""))
+            # Find where the program prints that message: the code around it shows the cause.
+            for l in keep[-3:]:
+                frag = l.split(":")[0].strip()
+                if len(frag) < 6:
+                    continue
+                for f, rel in _source_files(root):
+                    text = f.read_text(encoding="utf-8", errors="ignore")
+                    i = text.find(frag)
+                    if i >= 0:
+                        ln = text[:i].count("\n") + 1
+                        files.add(str(rel))
+                        out.append(f"That message is printed at {rel}:{ln}. The code before it:\n" + _signature(f, ln, before=10, after=1))
+                        break
+    stubs = find_stubs(root)
+    if stubs:
+        targets = stubs
+        files |= {h["file"] for h in stubs}
+        out.append("STUBS LEFT IN THE PRODUCT CODE (the real work is missing here):\n"
+                   + "\n".join(f"{h['file']}:{h['line']}: {h['text']}" for h in stubs)
+                   + "\nA test cannot pass while the code it calls is a stub. Replace these lines with the real code.")
+    if not out:
+        return {"text": "", "files": [], "targets": []}
+    return {"text": "INVESTIGATION (the program itself, outside the test):\n\n" + "\n\n".join(out),
+            "files": sorted(files), "targets": targets}
+
+
 def untouched_targets(root: pathlib.Path, targets: list[dict]) -> list[dict]:
     """Lines the investigation named as the cause that are still exactly as they were."""
     left = []
@@ -1967,6 +2021,8 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
             tail = "\n".join(vcomb.splitlines()[-25:])
             note = f"[forge] verify_cmd after your edits: FAIL (exit={vrc})\n```\n{tail}\n```\nFix the cause and write the files again."
             inv = investigate(root, vcomb, limit=2500)
+            if not inv["text"]:
+                inv = investigate_runtime(root, task, probe=False)
             targets = inv["targets"] or task.get("investigation_targets") or []
             left = untouched_targets(root, targets)
             if left:
@@ -2846,6 +2902,8 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                     kind = cache[cur_ev[0]]
                 task["last_diagnosis"] = kind
                 inv = investigate(root, last_err)
+                if not inv["text"]:
+                    inv = investigate_runtime(root, task)
                 if inv["text"]:
                     task["investigation"] = inv["text"]
                     task["investigation_targets"] = inv["targets"]
