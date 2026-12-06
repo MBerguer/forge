@@ -57,8 +57,14 @@ def now_status(root: pathlib.Path, tasks: dict | None, run_log: pathlib.Path | N
     out = {"text": "", "task": None, "fail": None, "turn": None, "log_age": None, "warn": ""}
     started = next((e for e in reversed(evs) if e.get("event") == "task_started"), None)
     last = evs[-1] if evs else None
-    if last and last.get("event") in ("run_finished", "finished", "dag_finished"):
-        out["text"] = "La corrida terminó."
+    try:
+        sup = json.loads((root / ".forge" / "supervisor.json").read_text())
+    except (OSError, ValueError):
+        sup = {}
+    if sup.get("state") in ("finished", "stopped") or (last and last.get("event") in ("run_finished", "finished", "dag_finished")
+                                                       and not sup.get("state") == "running"):
+        why = {"budget": "se terminó el tiempo"}.get(sup.get("phase"), sup.get("last_decision") or "")
+        out["text"] = f"La corrida terminó{': ' + why if why else ''}. No está trabajando."
         return out
     if started:
         tid = started["id"]
