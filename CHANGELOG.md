@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.25] - 2026-12-06
+
+### Fixed
+- Placeholder endpoints that answer 501 (NOT_IMPLEMENTED) stay in the investigation as information, but the cause-line guard no longer asks the worker to change them. They are later tasks' work, and the guard pulled the worker away from the real cause.
+
 ## [0.5.24] - 2026-12-06
 
 ### Fixed

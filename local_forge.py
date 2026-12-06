@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.24"
+__version__ = "0.5.25"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -1145,7 +1145,8 @@ def investigate_runtime(root: pathlib.Path, task: dict, probe: bool = True) -> d
                         break
     stubs = find_stubs(root)
     if stubs:
-        targets = stubs
+        # Placeholder endpoints (501 responses) are later tasks' work. Only a stub that skips the real work is a cause.
+        targets = [h for h in stubs if not re.search(r"NOT_IMPLEMENTED|NotImplemented|501", h["text"])]
         files |= {h["file"] for h in stubs}
         out.append("STUBS LEFT IN THE PRODUCT CODE (the real work is missing here):\n"
                    + "\n".join(f"{h['file']}:{h['line']}: {h['text']}" for h in stubs)
