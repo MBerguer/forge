@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.26] - 2026-12-06
+
+### Fixed
+- Database files (`*.db`, `*.sqlite`, their journal and WAL files) go into .gitignore, and a tracked one leaves the index. Before, a task committed the `dealerline.db` that a test run created.
+
 ## [0.5.25] - 2026-12-06
 
 ### Fixed

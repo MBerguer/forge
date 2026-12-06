@@ -851,6 +851,19 @@ def test_product_first_nudge():
 results.append(("a test-only edit is sent back to the product code", test_product_first_nudge()))
 
 
+def test_database_files_leave_git():
+    import tempfile, subprocess
+    d = pathlib.Path(tempfile.mkdtemp())
+    subprocess.run("git init -q && git config user.email t@t && git config user.name t", shell=True, cwd=d)
+    (d / "app.db").write_bytes(b"x"); (d / "main.rs").write_text("fn main(){}")
+    subprocess.run("git add -A && git commit -qm init", shell=True, cwd=d)
+    lf.ensure_ignores(d, "rust")
+    tracked = subprocess.run("git ls-files", shell=True, cwd=d, capture_output=True, text=True).stdout.split()
+    assert "app.db" not in tracked and "main.rs" in tracked and (d / "app.db").exists()
+    return True
+results.append(("database files leave git and stay on disk", test_database_files_leave_git()))
+
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")
