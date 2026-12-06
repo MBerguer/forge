@@ -842,6 +842,15 @@ def test_investigate_runtime_finds_stubs():
 results.append(("runtime investigation finds stubs the test depends on", test_investigate_runtime_finds_stubs()))
 
 
+def test_product_first_nudge():
+    assert "Fix the product there" in lf.test_only_nudge({"tests/integration_test.rs"}, ["src/main.rs"])
+    assert lf.test_only_nudge({"tests/integration_test.rs", "src/main.rs"}, ["src/main.rs"]) == ""
+    assert lf.test_only_nudge({"tests/a.rs"}, ["tests/a.rs"]) == ""
+    assert lf.fail_line("struct CustomerCmd not found in scope\nNOT SERVING: x exited 1") == "NOT SERVING: x exited 1"
+    return True
+results.append(("a test-only edit is sent back to the product code", test_product_first_nudge()))
+
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

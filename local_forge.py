@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.22"
+__version__ = "0.5.23"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -1175,6 +1175,19 @@ def target_nudge(left: list[dict]) -> str:
             + "\nThe wrong type is made on that line. Change that line first, then build again.")
 
 
+def investigation_files(task: dict) -> list[str]:
+    return sorted({t["file"] for t in task.get("investigation_targets") or []} | set(task.get("investigation_files") or []))
+
+
+def test_only_nudge(written: set[str], cause_files: list[str]) -> str:
+    """The worker edited only tests while the cause is in product code: send it back to the product."""
+    prod = [f for f in cause_files if not TEST_PATH.search(f)]
+    if not written or not prod or not all(TEST_PATH.search(f) for f in written):
+        return ""
+    return ("[forge] You changed only tests (" + ", ".join(sorted(written)) + "). The cause is in product code: "
+            + ", ".join(prod) + ". Fix the product there. Do not change the test to work around the bug.")
+
+
 def inv_text(task: dict) -> str:
     return ("\n\n" + task["investigation"]) if task.get("investigation") else ""
 
@@ -1828,7 +1841,9 @@ FAIL_LINE = re.compile(r"error(\[E\d+\])?:|panicked|FAILED|failed|AssertionError
 def fail_line(err: str) -> str:
     """One line a person can read: why the last try failed."""
     lines = [l.strip() for l in (err or "").splitlines() if l.strip()]
-    hit = next((l for l in lines if FAIL_LINE.search(l) and not l.startswith("error: test failed")), "")
+    strong = re.compile(r"^(error(\[E\d+\])?:|thread '.*' panicked|FAIL|FAILED|AssertionError|Traceback|\w+Error:|NOT )")
+    hit = next((l for l in lines if strong.search(l) and not l.startswith("error: test failed")), "") or \
+        next((l for l in lines if FAIL_LINE.search(l) and not l.startswith("error: test failed")), "")
     return (hit or (lines[-1] if lines else ""))[:160]
 
 
@@ -1969,10 +1984,17 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
         user_parts.append("## Existing Owned Files\n" + "\n\n".join(existing_snippets))
     if dep_context:
         user_parts.append("## Dependency Code (read-only, written by earlier tasks)\n" + dep_context)
+    if proof_text(task):
+        user_parts.append("## What The Real Program Must Do\nThis task passes only when " + proof_text(task)
+                          + ". The forge checks this on the real program, so a test alone cannot make it pass.")
     if prior_error:
         user_parts.append(f"## Previous Attempt Failed — Fix This Exact Error\n```\n{prior_error[:3000]}\n```")
         if task.get("investigation"):
             user_parts.append("## Investigation Of That Error\n" + task["investigation"])
+            prod = [f for f in investigation_files(task) if not TEST_PATH.search(f)]
+            if prod:
+                user_parts.append("## Where To Fix\nThe investigation found the cause in product code: " + ", ".join(prod)
+                                  + ". Fix it there. The test describes the right behavior: never change a test to work around a product bug.")
         if error_hints(prior_error):
             user_parts.append("## Known Fix For This Error\n" + error_hints(prior_error))
 
@@ -1982,6 +2004,7 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
     ]
     owned = {str(pathlib.PurePosixPath(f)) for f in (task.get("files_owned") or [])}
 
+    written: set[str] = set()
     for turn in range(1, 9):
         msg, finish, usage, dt = call_llm(api_url, model, messages, tools=WORKER_TOOLS, max_tokens=8192)
         tcs = msg.get("tool_calls") or []
@@ -2008,7 +2031,9 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
                 res = f"ERROR parsing JSON args: {e}"
             else:
                 res = exec_tool(root, fn["name"], args, allowed=owned)
-                wrote = wrote or (fn["name"] == "write_file" and res.startswith("Wrote"))
+                if fn["name"] == "write_file" and res.startswith("Wrote"):
+                    wrote = True
+                    written.add(str(pathlib.PurePosixPath(args.get("path", ""))).lstrip("./"))
             messages.append({"role": "tool", "tool_call_id": tc["id"], "name": fn["name"], "content": res})
         if wrote:
             # Run the verify for the worker after each edit turn: it saves a tool turn and stops the loop on success.
@@ -2031,6 +2056,10 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
             if inv["text"]:
                 note += "\n\n" + inv["text"]
                 owned |= set(inv["files"])
+            nudge = test_only_nudge(written, sorted(set(inv["files"]) | set(investigation_files(task))))
+            if nudge:
+                note += "\n\n" + nudge
+                print(f"  [worker:{task['id']}] edited only tests while the cause is in product code", flush=True)
             messages.append({"role": "user", "content": note})
 
     # Deterministic Verification Gate (ground truth)
@@ -2907,6 +2936,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 if inv["text"]:
                     task["investigation"] = inv["text"]
                     task["investigation_targets"] = inv["targets"]
+                    task["investigation_files"] = inv["files"]
                     extra = sorted(set(inv["files"]) - set(task.get("files_owned") or []))
                     task["files_owned"] = sorted(set(task.get("files_owned") or []) | set(inv["files"]))
                     log_event(root, "investigated", {"id": task["id"], "files": inv["files"], "widened": extra,

@@ -2,6 +2,15 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.23] - 2026-12-06
+
+### Added
+- The worker prompt says what the real program must do (listen on $PORT, answer routes, know commands), and that a test alone cannot make the task pass.
+- When the investigation finds the cause in product code, the prompt says to fix it there and never change a test to work around it. If the worker edits only tests in a turn, the next message sends it back to the product file. Before, a task titled "Create integration test" found the real bug in `main.rs` and then patched the test around it.
+
+### Fixed
+- The failure reason on the dashboard prefers real error lines (`error:`, `NOT SERVING`, a panic) over any line that contains "not found".
+
 ## [0.5.22] - 2026-12-06
 
 ### Added
