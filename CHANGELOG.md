@@ -2,6 +2,13 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.21] - 2026-12-06
+
+### Added
+- The investigation also runs inside an attempt, after each failed verify. Before, it ran only between attempts, and the worker saw only the raw error during its turns.
+- A guard on the cause line. The investigation names the line that makes the wrong type, for example `pub fn app(...) -> Router<AppState>`. If that line is still unchanged after the worker's edit, the next message tells the worker to change that line first. Before, the model got the right lead and kept editing the line where the error was reported.
+- The run log shows what the worker writes in each turn, so a person can see whether it read the investigation.
+
 ## [0.5.20] - 2026-12-05
 
 ### Added

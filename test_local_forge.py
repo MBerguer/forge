@@ -818,6 +818,10 @@ def test_investigate_follows_the_type():
     assert "src/server.rs:1" in t and "-> Router<AppState>" in t, t
     assert "for Router<()>" in t and "pub fn serve" in t and "web::serve(l, Router::new())" in t, t
     assert inv["files"] == ["src/server.rs"]
+    assert inv["targets"] == [{"file": "src/server.rs", "line": 1, "text": "pub fn app(s: AppState) -> Router<AppState> {"}], inv["targets"]
+    assert lf.untouched_targets(d, inv["targets"]) and "src/server.rs:1" in lf.target_nudge(inv["targets"])
+    (d / "src" / "server.rs").write_text("pub fn app(s: AppState) -> Router {\n    Router::new().with_state(s)\n}\n")
+    assert lf.untouched_targets(d, inv["targets"]) == []
     assert lf.investigate(d, "assertion failed: left == right")["text"] == ""
     return True
 results.append(("investigation follows the error to the line that makes the wrong type", test_investigate_follows_the_type()))

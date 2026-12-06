@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.20"
+__version__ = "0.5.21"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -1035,7 +1035,7 @@ def _doc_example(path: pathlib.Path, line: int) -> str:
 def investigate(root: pathlib.Path, err: str, limit: int = 3500) -> dict:
     """Do what a person does with a repeated error and return the facts, the files they live in, and the next step."""
     root = root.resolve()
-    out, files, seen = [], set(), set()
+    out, files, seen, targets = [], set(), set(), []
     sites = []
     for rx in SITE_RX:
         for m in rx.finditer(err or ""):
@@ -1061,6 +1061,9 @@ def investigate(root: pathlib.Path, err: str, limit: int = 3500) -> dict:
                     ln = text[:m.start()].count("\n") + 1
                     frel = str(pathlib.Path(f).resolve().relative_to(root))
                     files.add(frel)
+                    tline = text.splitlines()[ln - 1].strip() if ln - 1 < len(text.splitlines()) else ""
+                    if tline and not any(t["text"] == tline for t in targets):
+                        targets.append({"file": frel, "line": ln, "text": tline})
                     out.append(f"`{name}` on that line is built here, {frel}:{ln}. Its signature decides the type the error talks about:\n"
                                + _signature(pathlib.Path(f), ln, after=2))
                     break
@@ -1092,11 +1095,30 @@ def investigate(root: pathlib.Path, err: str, limit: int = 3500) -> dict:
         out.append(f"LIBRARY {p.name}:{n} (the function you call):\n{_signature(p, n, before=0, after=8)}"
                    + (f"\nThe library's own example:\n{ex}" if ex else ""))
     if not out:
-        return {"text": "", "files": []}
+        return {"text": "", "files": [], "targets": []}
     text = ("INVESTIGATION (facts from your code and from the library source):\n\n" + "\n\n".join(out)
             + "\n\nBefore editing, write one sentence: which line creates the wrong type or value. Fix THAT line. "
               "It is often a signature in another function, far from where the error is reported.")
-    return {"text": text[:limit], "files": sorted(files)}
+    return {"text": text[:limit], "files": sorted(files), "targets": targets if tm else []}
+
+
+def untouched_targets(root: pathlib.Path, targets: list[dict]) -> list[dict]:
+    """Lines the investigation named as the cause that are still exactly as they were."""
+    left = []
+    for t in targets or []:
+        try:
+            lines = [l.strip() for l in (root / t["file"]).read_text(encoding="utf-8", errors="ignore").splitlines()]
+        except OSError:
+            continue
+        if t["text"] in lines:
+            left.append(t)
+    return left
+
+
+def target_nudge(left: list[dict]) -> str:
+    return ("[forge] You did not change the line the investigation found as the cause:\n"
+            + "\n".join(f"{t['file']}:{t['line']}: {t['text']}" for t in left)
+            + "\nThe wrong type is made on that line. Change that line first, then build again.")
 
 
 def inv_text(task: dict) -> str:
@@ -1915,6 +1937,8 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
             f"in={usage.get('prompt_tokens',0)} out={usage.get('completion_tokens',0)}",
             flush=True,
         )
+        if content.strip():
+            print(f"  [worker:{task['id']}] says: {' '.join(content.split())[:240]}", flush=True)
         asst = {"role": "assistant", "content": content if content else None}
         if tcs:
             asst["tool_calls"] = tcs
@@ -1941,7 +1965,17 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
                 print(f"  [worker:{task['id']}] verify passed after turn {turn}, stopping early", flush=True)
                 break
             tail = "\n".join(vcomb.splitlines()[-25:])
-            messages.append({"role": "user", "content": f"[forge] verify_cmd after your edits: FAIL (exit={vrc})\n```\n{tail}\n```\nFix the cause and write the files again."})
+            note = f"[forge] verify_cmd after your edits: FAIL (exit={vrc})\n```\n{tail}\n```\nFix the cause and write the files again."
+            inv = investigate(root, vcomb, limit=2500)
+            targets = inv["targets"] or task.get("investigation_targets") or []
+            left = untouched_targets(root, targets)
+            if left:
+                note += "\n\n" + target_nudge(left)
+                print(f"  [worker:{task['id']}] cause line still unchanged: {left[0]['file']}:{left[0]['line']}", flush=True)
+            if inv["text"]:
+                note += "\n\n" + inv["text"]
+                owned |= set(inv["files"])
+            messages.append({"role": "user", "content": note})
 
     # Deterministic Verification Gate (ground truth)
     task["verify_cmd"] = localize_cmd(task["verify_cmd"], root)
@@ -2814,12 +2848,14 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 inv = investigate(root, last_err)
                 if inv["text"]:
                     task["investigation"] = inv["text"]
+                    task["investigation_targets"] = inv["targets"]
                     extra = sorted(set(inv["files"]) - set(task.get("files_owned") or []))
                     task["files_owned"] = sorted(set(task.get("files_owned") or []) | set(inv["files"]))
                     log_event(root, "investigated", {"id": task["id"], "files": inv["files"], "widened": extra,
                                                      "lead": inv["text"].split("\n\n")[1][:160] if "\n\n" in inv["text"] else ""})
                 else:
                     task.pop("investigation", None)
+                    task.pop("investigation_targets", None)
                 log_event(root, "task_diagnosed", {"id": task["id"], "kind": kind, "attempt": task["attempts"],
                                                     "why": fail_line(last_err)})
                 print(f"[forge] {task['id']} attempt {task['attempts']} failed verification. Diagnosis: {kind}", flush=True)
