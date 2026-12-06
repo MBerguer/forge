@@ -79,6 +79,9 @@ def now_status(root: pathlib.Path, tasks: dict | None, run_log: pathlib.Path | N
             f = fails[-1]
             out["fail"] = {"kind": f.get("kind"), "es": KIND_ES.get(f.get("kind"), f.get("kind")), "why": f.get("why", ""),
                            "count": len(fails)}
+        invs = [e for e in evs if e.get("event") == "investigated" and e.get("id") == tid]
+        if invs and invs[-1].get("lead"):
+            out["lead"] = invs[-1]["lead"]
     if run_log and run_log.exists():
         out["log_age"] = int(now - run_log.stat().st_mtime)
         tail = run_log.read_text(encoding="utf-8", errors="ignore").splitlines()[-30:]
@@ -338,7 +341,7 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font:11px/1.55 "SF Mono"
   <span class="mono dim" id="clock" style="font-size:11px;letter-spacing:.1em"></span>
 </header>
 <div class="banner" id="banner"></div>
-<div class="now" id="now"><div id="nowTxt">conectando…</div><div class="t2" id="nowTitle"></div><div class="f" id="nowFail"></div><div class="w" id="nowWarn"></div></div>
+<div class="now" id="now"><div id="nowTxt">conectando…</div><div class="t2" id="nowTitle"></div><div class="f" id="nowFail"></div><div class="t2" id="nowLead"></div><div class="w" id="nowWarn"></div></div>
 
 <main>
   <!-- HERO -->
@@ -644,6 +647,7 @@ function renderNow(n){
   $('nowTitle').textContent=n.task? n.task.title : '';
   $('nowFail').textContent=n.fail? `Último fallo (${n.fail.count} fallos en esta tarea en total): ${n.fail.es}${n.fail.why? ' · '+n.fail.why : ''}` : '';
   $('nowWarn').textContent=n.warn||'';
+  $('nowLead').textContent=n.lead? 'Investigación: '+n.lead : '';
 }
 
 function render(j){

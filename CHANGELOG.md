@@ -2,6 +2,20 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.20] - 2026-12-05
+
+### Added
+- An investigation step after each failed attempt. It does what a person does with a compiler error:
+  1. Read the line the error points to in the project.
+  2. Follow each call on that line to the function that builds the value, and show its signature. The cause is often there, far from the error.
+  3. For "type X does not implement trait T", search the library source for the types that do implement T, and show them next to X.
+  4. Show the library function's full signature and the first example from its doc comment.
+- The worker, the split and the rewrite get this investigation. The worker must name the line that creates the wrong type before it edits. Files the investigation finds become editable for the task.
+- The `investigated` event, and a line on the dashboard with the lead.
+
+### Fixed
+- The dashboard says the run is over when the supervisor finished or stopped it.
+
 ## [0.5.19] - 2026-12-04
 
 ### Added

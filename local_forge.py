@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.19"
+__version__ = "0.5.20"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -974,6 +974,135 @@ def error_hints(err: str) -> str:
     return "\n".join(f"KNOWN FIX: {h}" for rx, h in ERROR_HINTS if rx.search(err or ""))
 
 
+# =========================
+# INVESTIGATION: what a person does when the same error comes back
+# =========================
+# 1. Read where the error points in the project.  2. Follow each call on that line to the function that builds the
+# value: the cause is often a signature far from the error.  3. For "X does not implement T", ask the library which
+# types DO implement T and compare with X.  4. Read the library function's signature and its doc example.
+SITE_RX = [re.compile(r"-->\s+([^\s:]+):(\d+):\d+"),                       # rust
+           re.compile(r"^\s*([\w./\-]+\.(?:go|ts|tsx|js|mjs|py|rs)):(\d+)(?::\d+)?", re.M),  # go, ts, eslint
+           re.compile(r'File "([^"]+)", line (\d+)')]                        # python
+DEF_RX = r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|func|def|function)\s+{name}\b[^{{:]*"
+TRAIT_RX = re.compile(r"the trait bound `(?:for<[^>]*>\s*)?([\w:]+)(<[^`]*?>)?: ([\w:]+)<([\w:]+)")
+NOT_IMPL_RX = re.compile(r"`([\w:]+)(<[^`]*?>)?` (?:does not implement|is not an?) `?([\w:]+)")
+KEYWORDS = {"if", "for", "while", "match", "return", "Some", "Ok", "Err", "await", "let", "fn", "new", "map_err",
+            "unwrap", "expect", "format", "println", "print", "len", "range", "append", "make", "self", "super"}
+
+
+def _dep_roots(root: pathlib.Path, err: str) -> list[pathlib.Path]:
+    """Library sources the error names, plus where the stack keeps its dependencies."""
+    roots = set()
+    for m in re.finditer(r"(/[^\s:]*?/(?:registry/src/[^/]+/[^/]+|pkg/mod/[^@\s]+@[^/\s]+|site-packages/[^/\s]+|node_modules/(?:@[^/]+/)?[^/\s]+))", err):
+        p = pathlib.Path(m.group(1))
+        if p.is_dir():
+            roots.add(p)
+    return sorted(roots)[:4]
+
+
+def _signature(path: pathlib.Path, line: int, before: int = 0, after: int = 6) -> str:
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return ""
+    lo, hi = max(0, line - 1 - before), min(len(lines), line - 1 + after)
+    return "\n".join(f"{i + 1}: {lines[i]}" for i in range(lo, hi))
+
+
+def _doc_example(path: pathlib.Path, line: int) -> str:
+    """The first code example in the doc comment just above a library function."""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()[:line]
+    except OSError:
+        return ""
+    doc = []
+    for l in reversed(lines[:-1]):
+        t = l.strip()
+        if t.startswith(("///", "//", "#", "*", '"""')) or not t:
+            doc.append(re.sub(r"^\s*(///|//|#|\*)\s?", "", l))
+            if len(doc) > 120:
+                break
+        elif t.startswith("#["):
+            continue
+        else:
+            break
+    doc.reverse()
+    text = "\n".join(doc)
+    m = re.search(r"```[a-z]*\n(.*?)```", text, re.S)
+    return "\n".join(x for x in (m.group(1) if m else "").splitlines() if not x.lstrip().startswith("# "))[:900]
+
+
+def investigate(root: pathlib.Path, err: str, limit: int = 3500) -> dict:
+    """Do what a person does with a repeated error and return the facts, the files they live in, and the next step."""
+    root = root.resolve()
+    out, files, seen = [], set(), set()
+    sites = []
+    for rx in SITE_RX:
+        for m in rx.finditer(err or ""):
+            p = pathlib.Path(m.group(1))
+            p = p if p.is_absolute() else root / p
+            if p.exists() and (p.resolve(), int(m.group(2))) not in seen:
+                seen.add((p.resolve(), int(m.group(2))))
+                sites.append((p.resolve(), int(m.group(2))))
+    local = [(p, n) for p, n in sites if str(p).startswith(str(root)) and "/target/" not in str(p)]
+    library = [(p, n) for p, n in sites if not str(p).startswith(str(root))]
+    srcs = [(f, f.read_text(encoding="utf-8", errors="ignore")) for f, _ in _source_files(root)]
+    for p, n in local[:3]:
+        rel = p.relative_to(root)
+        files.add(str(rel))
+        out.append(f"ERROR SITE {rel}:{n}\n{_signature(p, n, before=1, after=2)}")
+        line = (p.read_text(encoding="utf-8", errors="ignore").splitlines() + [""])[n - 1]
+        for name in dict.fromkeys(re.findall(r"\b([A-Za-z_]\w{2,})\s*\(", line)):
+            if name in KEYWORDS:
+                continue
+            for f, text in srcs:
+                m = re.search(r"^[ \t]*" + DEF_RX.format(name=re.escape(name)), text, re.M)
+                if m:
+                    ln = text[:m.start()].count("\n") + 1
+                    frel = str(pathlib.Path(f).resolve().relative_to(root))
+                    files.add(frel)
+                    out.append(f"`{name}` on that line is built here, {frel}:{ln}. Its signature decides the type the error talks about:\n"
+                               + _signature(pathlib.Path(f), ln, after=2))
+                    break
+    tm = TRAIT_RX.search(err or "") or NOT_IMPL_RX.search(err or "")
+    deps = _dep_roots(root, err)
+    if tm:
+        have = tm.group(1).split("::")[-1] + (tm.group(2) or "")
+        trait = tm.group(3).split("::")[-1]
+        arg = tm.group(4).split("::")[-1] if tm.re is TRAIT_RX else ""
+        impls = []
+        for d in deps:
+            try:
+                r = subprocess.run(["grep", "-rnE", rf"impl\b.*\b{re.escape(trait)}<[^>]*{re.escape(arg)}.*\bfor\b", str(d)],
+                                   capture_output=True, text=True, timeout=20)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            impls += [l.split(str(d) + "/", 1)[-1].strip()[:200] for l in r.stdout.splitlines()[:8]]
+        if impls:
+            out.append(f"Your value has type `{have}`. The library implements `{trait}` only for these types:\n"
+                       + "\n".join(impls) + f"\nCompare `{have}` with them. Change the code that creates the value so it has one of these types.")
+    for p, n in library[:2]:
+        try:
+            ll = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+            n = next((i + 1 for i in range(n - 1, max(-1, n - 15), -1)
+                      if re.match(r"\s*(pub(\([^)]*\))?\s+)?(async\s+)?(fn|func|def|function)\b", ll[i])), n)
+        except OSError:
+            pass
+        ex = _doc_example(p, n)
+        out.append(f"LIBRARY {p.name}:{n} (the function you call):\n{_signature(p, n, before=0, after=8)}"
+                   + (f"\nThe library's own example:\n{ex}" if ex else ""))
+    if not out:
+        return {"text": "", "files": []}
+    text = ("INVESTIGATION (facts from your code and from the library source):\n\n" + "\n\n".join(out)
+            + "\n\nBefore editing, write one sentence: which line creates the wrong type or value. Fix THAT line. "
+              "It is often a signature in another function, far from where the error is reported.")
+    return {"text": text[:limit], "files": sorted(files)}
+
+
+def inv_text(task: dict) -> str:
+    return ("\n\n" + task["investigation"]) if task.get("investigation") else ""
+
+
 def with_diagnosis(err: str, kind: str | None = None) -> str:
     kind = kind or diagnose_failure(err)
     known = error_hints(err)
@@ -1766,6 +1895,8 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
         user_parts.append("## Dependency Code (read-only, written by earlier tasks)\n" + dep_context)
     if prior_error:
         user_parts.append(f"## Previous Attempt Failed — Fix This Exact Error\n```\n{prior_error[:3000]}\n```")
+        if task.get("investigation"):
+            user_parts.append("## Investigation Of That Error\n" + task["investigation"])
         if error_hints(prior_error):
             user_parts.append("## Known Fix For This Error\n" + error_hints(prior_error))
 
@@ -2680,13 +2811,22 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                             cache[cur_ev[0]] = "logic"
                     kind = cache[cur_ev[0]]
                 task["last_diagnosis"] = kind
+                inv = investigate(root, last_err)
+                if inv["text"]:
+                    task["investigation"] = inv["text"]
+                    extra = sorted(set(inv["files"]) - set(task.get("files_owned") or []))
+                    task["files_owned"] = sorted(set(task.get("files_owned") or []) | set(inv["files"]))
+                    log_event(root, "investigated", {"id": task["id"], "files": inv["files"], "widened": extra,
+                                                     "lead": inv["text"].split("\n\n")[1][:160] if "\n\n" in inv["text"] else ""})
+                else:
+                    task.pop("investigation", None)
                 log_event(root, "task_diagnosed", {"id": task["id"], "kind": kind, "attempt": task["attempts"],
                                                     "why": fail_line(last_err)})
                 print(f"[forge] {task['id']} attempt {task['attempts']} failed verification. Diagnosis: {kind}", flush=True)
                 # Self-heal: a broken verify_cmd is fixed once by the Architect. It is not the worker's fault.
                 if kind in VERIFY_FAULTS and not task.get("verify_repaired"):
                     try:
-                        new_cmd = repair_verify(root, arch_url, architect_model, task, with_diagnosis(last_err, kind))
+                        new_cmd = repair_verify(root, arch_url, architect_model, task, with_diagnosis(last_err, kind) + inv_text(task))
                         task["verify_fix"] = {"old": task["verify_cmd"], "err": last_err[-1500:]}
                         task["verify_cmd"] = new_cmd
                         prev_ev = None
@@ -2753,7 +2893,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 kind = task.get("last_diagnosis") or diagnose_failure(last_err)
                 if task["depth"] < max_depth and kind not in NO_SPLIT:
                     try:
-                        children = split_task_recursively(root, arch_url, architect_model, task, with_diagnosis(last_err, kind), attempt_diff)
+                        children = split_task_recursively(root, arch_url, architect_model, task, with_diagnosis(last_err, kind) + inv_text(task), attempt_diff)
                         if children:
                             task["status"] = "split"
                             idx = tasks.index(task)
@@ -2766,7 +2906,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 # Last rung before BLOCKED: rewrite description and verify once, with a fresh attempt budget.
                 if not task.get("rewritten"):
                     try:
-                        obj = rewrite_task(root, arch_url, architect_model, task, with_diagnosis(last_err, kind), attempt_diff)
+                        obj = rewrite_task(root, arch_url, architect_model, task, with_diagnosis(last_err, kind) + inv_text(task), attempt_diff)
                         task["description"] = obj["description"]
                         task["verify_cmd"] = obj["verify_cmd"]
                         task["rewritten"] = True

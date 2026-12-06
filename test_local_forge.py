@@ -804,6 +804,25 @@ def test_error_hints():
 results.append(("known fixes for repeated stack errors", test_error_hints()))
 
 
+def test_investigate_follows_the_type():
+    import tempfile
+    d = pathlib.Path(tempfile.mkdtemp()); (d / "src").mkdir()
+    lib = pathlib.Path(tempfile.mkdtemp()) / "registry" / "src" / "idx" / "web-1.0" / "src"; lib.mkdir(parents=True)
+    (lib / "serve.rs").write_text("/// Serve a router.\n///\n/// ```\n/// web::serve(l, Router::new()).await;\n/// ```\npub fn serve<M>(l: L, m: M)\nwhere\n    M: Service<Incoming>,\n{}\n")
+    (lib / "router.rs").write_text("impl Service<Incoming> for Router<()> {}\n")
+    (d / "src" / "server.rs").write_text("pub fn app(s: AppState) -> Router<AppState> {\n    Router::new().with_state(s)\n}\n\nasync fn run(l: L, s: AppState) {\n    web::serve(l, app(s)).await;\n}\n")
+    err = ("error[E0277]: the trait bound `Router<AppState>: Service<Incoming>` is not satisfied\n"
+           f"   --> src/server.rs:6:19\n   --> {lib}/serve.rs:8:8\n")
+    inv = lf.investigate(d, err)
+    t = inv["text"]
+    assert "src/server.rs:1" in t and "-> Router<AppState>" in t, t
+    assert "for Router<()>" in t and "pub fn serve" in t and "web::serve(l, Router::new())" in t, t
+    assert inv["files"] == ["src/server.rs"]
+    assert lf.investigate(d, "assertion failed: left == right")["text"] == ""
+    return True
+results.append(("investigation follows the error to the line that makes the wrong type", test_investigate_follows_the_type()))
+
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")
