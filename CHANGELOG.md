@@ -2,6 +2,13 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.30] - 2026-12-07
+
+### Added
+- Time cap per task: 15% of the run, between 45 and 90 minutes. A task that uses it without passing goes to the split, whatever its diagnosis. Logged as `task_overtime`.
+- The worker prompt fits the context window the server really loaded (LM Studio `/api/v0/models`, or `FORGE_CTX`). Old tool outputs are trimmed first. The task, the system prompt and every assistant step stay whole.
+- An HTTP 400 from the model server trims the prompt harder and sends it again, instead of failing three times with the same prompt.
+
 ## [0.5.29] - 2026-12-07
 
 ### Added

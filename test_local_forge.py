@@ -919,6 +919,24 @@ def test_budget_extension():
 results.append(("the supervisor extends a used budget while the run makes progress", test_budget_extension()))
 
 
+def test_context_compaction_and_task_cap():
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "task"}]
+    for i in range(8):
+        msgs += [{"role": "assistant", "content": f"step {i}"}, {"role": "tool", "tool_call_id": str(i), "content": "x" * 6000}]
+    assert lf.fit_context(msgs, 100000, 1000) == ""
+    note = lf.fit_context(msgs, 12000, 2000)
+    assert note and lf.est_tokens(msgs) <= int(12000 * 0.9) - 2000
+    assert msgs[1]["content"] == "task" and msgs[-2]["content"] == "step 7"
+    assert "trimmed to fit the context" in msgs[3]["content"]
+    assert lf.task_cap_s(12) == 3600 * 1.5 and lf.task_cap_s(2) == 3600 * 0.75 and lf.task_cap_s(8) == 3600 * 1.2
+    import os
+    os.environ["FORGE_CTX"] = "16384"; lf._CTX.clear()
+    assert lf.loaded_context("http://127.0.0.1:9/v1", "m") == 16384
+    del os.environ["FORGE_CTX"]; lf._CTX.clear()
+    return True
+results.append(("old tool output is compacted to fit the window, a task has a time cap", test_context_compaction_and_task_cap()))
+
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

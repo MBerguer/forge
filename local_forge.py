@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.29"
+__version__ = "0.5.30"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -810,7 +810,63 @@ def llm_headers(api_url: str) -> dict:
     return headers
 
 
+_CTX: dict[str, int] = {}
+
+
+def loaded_context(api_url: str, model: str) -> int:
+    """The context window the server really loaded for this model. LM Studio tells; others fall back to FORGE_CTX."""
+    key = f"{api_url}|{model}"
+    if key not in _CTX:
+        n = int(os.environ.get("FORGE_CTX", "0") or 0)
+        if not n:
+            try:
+                base = api_url.rstrip("/").rsplit("/v1", 1)[0]
+                with urllib.request.urlopen(f"{base}/api/v0/models", timeout=5) as r:
+                    for m in json.loads(r.read()).get("data", []):
+                        if m.get("id") == model and m.get("loaded_context_length"):
+                            n = int(m["loaded_context_length"])
+            except Exception:
+                pass
+        _CTX[key] = n or 32768
+    return _CTX[key]
+
+
+def est_tokens(messages: list) -> int:
+    return sum(len(json.dumps(m, ensure_ascii=False)) for m in messages) // 3
+
+
+def compact_messages(messages: list, keep_last: int = 4, keep_chars: int = 400) -> int:
+    """Shrink old tool outputs in place: the newest stay whole, older ones keep their head. Returns chars removed.
+    The task, the system prompt and every assistant step stay, so the worker still knows what it did."""
+    tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    cut = 0
+    for i in tool_idx[:-keep_last] if keep_last else tool_idx:
+        c = messages[i].get("content") or ""
+        if isinstance(c, str) and len(c) > keep_chars + 80:
+            messages[i]["content"] = c[:keep_chars] + f"\n[... {len(c) - keep_chars} chars of old output trimmed to fit the context ...]"
+            cut += len(c) - keep_chars
+    return cut
+
+
+def fit_context(messages: list, ctx: int, max_tokens: int) -> str:
+    """Compact old tool outputs until the prompt leaves room for the answer. Returns a note when it acted."""
+    room = int(ctx * 0.9) - max_tokens
+    if est_tokens(messages) <= room:
+        return ""
+    before = est_tokens(messages)
+    for keep_last, keep_chars in ((4, 400), (2, 200), (1, 120), (0, 80)):
+        compact_messages(messages, keep_last, keep_chars)
+        if est_tokens(messages) <= room:
+            break
+    return f"context {before} -> {est_tokens(messages)} tokens (window {ctx})"
+
+
 def call_llm(api_url: str, model: str, messages: list, tools: list | None = None, max_tokens: int = 8192, retries: int = 3):
+    ctx = loaded_context(api_url, model)
+    max_tokens = min(max_tokens, ctx // 3)
+    note = fit_context(messages, ctx, max_tokens)
+    if note:
+        print(f"[forge] compacted old tool output: {note}", flush=True)
     payload = {
         "model": model,
         "messages": messages,
@@ -839,6 +895,18 @@ def call_llm(api_url: str, model: str, messages: list, tools: list | None = None
             return ch["message"], ch.get("finish_reason"), data.get("usage") or {}, dt
         except Exception as e:
             last_err = e
+            body = ""
+            if isinstance(e, urllib.error.HTTPError):
+                try:
+                    body = e.read().decode("utf-8", "ignore")[:300]
+                except Exception:
+                    pass
+            if isinstance(e, urllib.error.HTTPError) and e.code == 400:
+                # Almost always a prompt over the loaded window: shrink it harder and send again.
+                ctx = int(ctx * 0.75)
+                note = fit_context(messages, ctx, max_tokens) or "nothing left to trim"
+                payload["messages"] = messages
+                print(f"[forge] HTTP 400 ({body[:120]}), compacted old tool output: {note}", flush=True)
             wait_s = min(30, 5 * attempt)
             print(f"[forge] LLM call error (attempt {attempt}/{retries}): {e} — retrying in {wait_s}s", flush=True)
             time.sleep(wait_s)
@@ -2755,6 +2823,14 @@ def acquire_lock(root: pathlib.Path):
     return f
 
 
+TASK_CAP_MIN_H, TASK_CAP_MAX_H = 0.75, 1.5
+
+
+def task_cap_s(run_hours: float) -> float:
+    """Most time one task may take before it is split: 15% of the run, between 45 and 90 minutes."""
+    return 3600 * min(TASK_CAP_MAX_H, max(TASK_CAP_MIN_H, 0.15 * run_hours))
+
+
 def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_model: str, max_hours: float, max_depth: int, continuous: bool, unblock: bool = False, stack_override: str | None = None,
              architect_api_url: str | None = None, max_fix_rounds: int = 2, max_milestones: int = 8, replan: bool = False):
     ensure_git(root)
@@ -2928,11 +3004,14 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 git_rollback_working_tree(root)
                 log_event(root, "tree_cleaned", {"id": task["id"]})
             lessons = fq.lessons_block(stack["id"])
-            while task["attempts"] < task.get("max_attempts", 3) and time.time() < deadline:
+            cap_s = task_cap_s(max_hours)
+            while task["attempts"] < task.get("max_attempts", 3) and time.time() < deadline and task.get("spent_s", 0) < cap_s:
                 task["attempts"] += 1
                 save_tasks(root, state)
+                t_try = time.time()
                 passed, last_err = execute_worker_node(root, api_url, worker_model, task, prior_error=last_err,
                                                        dep_context=dependency_context(root, tasks, task), lessons=lessons)
+                task["spent_s"] = round(task.get("spent_s", 0) + time.time() - t_try)
                 if passed and task.get("must_wire"):
                     # Compiling is not proof of wiring: the real program must know every command.
                     miss = check_wired(root, task["must_wire"])
@@ -3092,7 +3171,14 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 attempt_diff = capture_attempt_diff(root)
                 git_rollback_working_tree(root)
                 kind = task.get("last_diagnosis") or diagnose_failure(last_err)
-                if task["depth"] < max_depth and kind not in NO_SPLIT:
+                overtime = task.get("spent_s", 0) >= cap_s
+                if overtime:
+                    # One task must not eat the budget: smaller steps are the remedy, whatever the diagnosis says.
+                    log_event(root, "task_overtime", {"id": task["id"], "minutes": round(task["spent_s"] / 60), "cap": round(cap_s / 60)})
+                    print(f"[forge] {task['id']} used {task['spent_s'] // 60} min (cap {cap_s // 60:.0f}), splitting it.", flush=True)
+                    last_err = (f"[forge] This task used {task['spent_s'] // 60} minutes without passing. "
+                                "Split it into smaller steps that each pass alone.\n" + last_err)
+                if task["depth"] < max_depth and (kind not in NO_SPLIT or overtime):
                     try:
                         children = split_task_recursively(root, arch_url, architect_model, task, with_diagnosis(last_err, kind) + inv_text(task), attempt_diff)
                         if children:
