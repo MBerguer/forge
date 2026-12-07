@@ -416,6 +416,44 @@ def run_acceptance(root: pathlib.Path, timeout: int = 1200) -> dict:
             "import_error": r["import_error"], "out": out}
 
 
+def quote_split_values(root: pathlib.Path, trace: pathlib.Path) -> list[str]:
+    """A test wrote run_cli("x add --name Acme Motors"): the shell splits the value and the program rejects
+    'Motors'. When the trace shows that exact rejection, quote the value in the test. Returns the fixed calls."""
+    if not trace.exists():
+        return []
+    bad = set()
+    for line in trace.read_text(encoding="utf-8", errors="ignore").splitlines():
+        try:
+            said = json.loads(line).get("said", "")
+        except ValueError:
+            continue
+        bad |= {w for w in re.findall(r"unexpected argument '([^'-][^']*)'|unrecognized arguments?: ([^-\s]\S*)", said)
+                for w in w if w}
+    if not bad:
+        return []
+    fixed = []
+    value = re.compile(r"(--[\w-]+) ([^\s'\"{}-][^\s'\"{}]*(?: [^\s'\"{}-][^\s'\"{}]*)+)(?= --|$)")
+    for f in acceptance_files(root):
+        text = f.read_text(encoding="utf-8")
+
+        def fix_call(m):
+            q = "'" if m.group(2) == '"' else '"'
+            body = m.group(3)
+
+            def fix_value(v):
+                if not set(v.group(2).split()) & bad:
+                    return v.group(0)
+                fixed.append(f"{f.name}: {v.group(1)} {v.group(2)}")
+                return f"{v.group(1)} {q}{v.group(2)}{q}"
+            return m.group(1) + m.group(2) + value.sub(fix_value, body) + m.group(2)
+        new = re.sub(r"(run_cli\(\s*f?)([\"'])((?:(?!\2).)*)\2", fix_call, text)
+        if new != text:
+            f.write_text(new, encoding="utf-8")
+    if fixed:
+        save_baseline(root)
+    return fixed
+
+
 def cli_errors(trace: pathlib.Path, limit: int = 8) -> str:
     """The distinct first error lines of the failing CLI calls, with how many calls hit each."""
     if not trace.exists():

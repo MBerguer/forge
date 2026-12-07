@@ -1011,6 +1011,30 @@ def test_harness_tolerates_own_setup():
 results.append(("the harness starts the app and takes data_dir even when a test overrides setup", test_harness_tolerates_own_setup()))
 
 
+def test_data_dir_fault_and_split_values():
+    import tempfile, json as j
+    import forge_quality as fq
+    line = "16 call(s): Database error: unable to open database file: /tmp/x/d.db   (e.g. args: item add --data-dir /tmp/x)"
+    assert lf.data_dir_fault(line) == (line[:200], "item add --data-dir /tmp/x")
+    assert lf.data_dir_fault("all good") is None
+    d = pathlib.Path(tempfile.mkdtemp()); (d / "acceptance").mkdir(); (d / ".forge").mkdir()
+    (d / "src").mkdir(); (d / "src/db.rs").write_text("fn open() {}\n"); (d / "src/main.rs").write_text("fn main() {}\n")
+    f = lf.product_faults(d, line)
+    assert f["mkdir"] == "item add --data-dir /tmp/x" and "create the data dir" in f["title"] and "src/db.rs" in f["files"]
+    task = lf.apply_faults({"id": "E1"}, f)
+    assert task["must_mkdir"] == "item add --data-dir /tmp/x" and "creates its data dir" in lf.proof_text(task)
+    (d / "acceptance/test_a.py").write_text('from _forge_harness import run_cli\n'
+                                            'run_cli(f"x create --name Acme Motors --tz UTC")\nrun_cli("y --text {v} w")\n')
+    tr = d / ".forge/t.jsonl"
+    tr.write_text(j.dumps({"args": "", "said": "error: unexpected argument 'Motors' found"}) + "\n")
+    assert fq.quote_split_values(d, tr) == ["test_a.py: --name Acme Motors"]
+    assert "--name 'Acme Motors' --tz UTC" in (d / "acceptance/test_a.py").read_text()
+    assert "{v} w" in (d / "acceptance/test_a.py").read_text()
+    assert fq.quote_split_values(d, tr) == []
+    return True
+results.append(("a missing data dir is a product fault, split test values get quoted", test_data_dir_fault_and_split_values()))
+
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

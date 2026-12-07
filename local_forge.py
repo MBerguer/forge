@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.33"
+__version__ = "0.5.34"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -526,7 +526,7 @@ def ensure_green_build(root: pathlib.Path, stack: dict, state: dict) -> dict | N
     return fix
 
 
-ENTRY_KEYS = ("must_flags", "must_wire", "must_serve")
+ENTRY_KEYS = ("must_flags", "must_wire", "must_serve", "must_mkdir")
 
 
 def ensure_entry_point(root: pathlib.Path, stack: dict, state: dict) -> dict | None:
@@ -539,6 +539,12 @@ def ensure_entry_point(root: pathlib.Path, stack: dict, state: dict) -> dict | N
     if any(t["status"] in ("pending", "in_progress") and any(t.get(k) for k in ENTRY_KEYS) for t in tasks):
         return None
     ar = fq.run_acceptance(root)
+    fixed = fq.quote_split_values(root, forge_dir(root) / "cli_trace.jsonl")
+    if fixed:
+        log_event(root, "acceptance_quoted", {"calls": fixed})
+        append_progress(root, f"Quoted {len(fixed)} multi-word values in acceptance CLI calls (the shell split them).")
+        print(f"[forge:qa] quoted {len(fixed)} multi-word option values the shell split in acceptance tests", flush=True)
+        ar = fq.run_acceptance(root)
     faults = product_faults(root, ar.get("out", ""))
     if not faults["title"]:
         return None
@@ -1970,7 +1976,7 @@ def inherit_proof(parent: dict, children: list[dict]):
             c["evidence"] = parent["evidence"]
         if parent.get("must_wire") or parent.get("must_serve"):
             c["files_owned"] = sorted(set(c.get("files_owned") or []) | set(parent.get("files_owned") or []))
-    for k in ("must_wire", "must_serve", "must_route", "must_flags", "flag_examples", "raise_above"):
+    for k in ("must_wire", "must_serve", "must_route", "must_flags", "flag_examples", "must_mkdir", "raise_above"):
         if parent.get(k) is not None and parent.get(k) != []:
             children[-1][k] = parent[k]
 
@@ -2021,6 +2027,8 @@ def proof_text(task: dict) -> str:
         parts.append("the program knows the commands " + ", ".join(task["must_wire"]))
     if task.get("must_flags"):
         parts.append("the program accepts the options " + ", ".join(task["must_flags"]))
+    if task.get("must_mkdir") is not None:
+        parts.append("the program creates its data dir when it does not exist")
     if task.get("must_serve"):
         parts.append("the server listens on $PORT")
     if task.get("raise_above") is not None:
@@ -2575,6 +2583,37 @@ def flag_examples(text: str, trace: pathlib.Path | None = None, per_flag: int = 
     return ex
 
 
+DATA_DIR_FAIL = re.compile(r"unable to open database file|could not open database|"
+                           r"(?:No such file or directory|ENOENT)[^\n]{0,80}(?:\.db|\.sqlite|data)", re.I)
+
+
+def data_dir_fault(text: str) -> tuple[str, str] | None:
+    """(error line, args of the failing call) when the program fails because its data dir does not exist yet."""
+    for line in (text or "").splitlines():
+        if DATA_DIR_FAIL.search(line):
+            m = re.search(r"\(e\.g\. args: (.+)\)\s*$", line)
+            return line.strip()[:200], (m.group(1).strip() if m else "")
+    return None
+
+
+def check_mkdir(root: pathlib.Path, args: str, timeout: int = 60) -> str | None:
+    """Runs a failing call again with a data dir that does not exist yet. None when the program copes."""
+    cli = load_gate(root).get("cli_cmd", "")
+    if not cli:
+        return None
+    base = tempfile.mkdtemp(prefix="forge-mkdir-")
+    fresh = f"{base}/not/there/yet"
+    call = re.sub(r"--data-dir(?:=|\s+)\S+", f"--data-dir {fresh}", args) if args else ""
+    try:
+        rc, out, err = run_sh(f"DATA_DIR={fresh} DB_PATH={fresh}/app.db {cli} {call} </dev/null", root, timeout=timeout)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+    text = quiet((err or "") + "\n" + (out or ""))
+    if DATA_DIR_FAIL.search(text):
+        return f"DATA DIR NOT CREATED: `{cli} {call}` with a data dir that does not exist yet says:\n{text[:600]}"
+    return None
+
+
 def flags_report(root: pathlib.Path, flags: list[str]) -> tuple[str, list[str]]:
     """Where the CLI is parsed, and what CONTRACT says about each rejected option."""
     texts = {str(rel): f.read_text(encoding="utf-8", errors="ignore") for f, rel in _source_files(root)}
@@ -2862,6 +2901,14 @@ def product_faults(root: pathlib.Path, evidence: str) -> dict:
             serve_report += f"\nEntry point {rel}:\n" + texts[rel][:1200]
         files = sorted(set(files) | {h.split(":", 1)[0] for h in hits} | {x for v in twins for x in v}
                        | {str(e) for e in entries[:1]})
+    dd = data_dir_fault(evidence)
+    dd_report = ""
+    if dd:
+        dd_report = (f"MISSING DATA DIR: the program fails when its data dir does not exist yet:\n{dd[0]}\n"
+                     "Create the directory and its parents (create_dir_all, os.makedirs, mkdir -p) before opening the "
+                     "database, in the one place that opens it.")
+        files = sorted(set(files) | set(store_files(root)) | {str(rel) for f, rel in _source_files(root)
+                                                              if MAIN_MARK.search(f.read_text(encoding="utf-8", errors="ignore"))})
     flags = unknown_flags(evidence)
     flag_report = ""
     if flags:
@@ -2869,9 +2916,10 @@ def product_faults(root: pathlib.Path, evidence: str) -> dict:
         files = sorted(set(files) | set(ffiles))
     fixes = ([f"wire {', '.join(unwired)} into the dispatcher that main calls"] if unwired else []) + \
             (["make the server listen on the port in $PORT"] if serving else []) + \
-            ([f"accept the option {', '.join(flags)} in the CLI parser"] if flags else [])
-    report = "\n\n".join(x for x in (wiring, serve_report, flag_report) if x)
-    return {"report": report, "unwired": unwired, "serving": serving, "flags": flags,
+            ([f"accept the option {', '.join(flags)} in the CLI parser"] if flags else []) + \
+            (["create the data dir before opening the database"] if dd else [])
+    report = "\n\n".join(x for x in (wiring, serve_report, flag_report, dd_report) if x)
+    return {"report": report, "unwired": unwired, "serving": serving, "flags": flags, "mkdir": dd[1] if dd else None,
             "flag_examples": flag_examples(evidence, forge_dir(root) / "cli_trace.jsonl") if flags else {}, "files": files,
             "title": ("Fix the entry point: " + " and ".join(fixes)) if fixes else ""}
 
@@ -2882,6 +2930,8 @@ def apply_faults(task: dict, faults: dict) -> dict:
         task["must_wire"] = faults["unwired"]
     if faults["serving"]:
         task["must_serve"] = True
+    if faults.get("mkdir") is not None:
+        task["must_mkdir"] = faults["mkdir"]
     if faults.get("flags"):
         task["must_flags"] = faults["flags"]
         task["flag_examples"] = faults.get("flag_examples") or {}
@@ -3170,6 +3220,12 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 passed, last_err = execute_worker_node(root, api_url, worker_model, task, prior_error=last_err,
                                                        dep_context=dependency_context(root, tasks, task), lessons=lessons)
                 task["spent_s"] = round(task.get("spent_s", 0) + time.time() - t_try)
+                if passed and task.get("must_mkdir") is not None:
+                    miss = check_mkdir(root, task["must_mkdir"])
+                    if miss:
+                        task["files_owned"] = sorted(set(task.get("files_owned") or []) | set(store_files(root)))
+                        passed, last_err = False, miss
+                        print(f"[forge] {task['id']} passed its verify but the program still needs its data dir to exist.", flush=True)
                 if passed and task.get("must_flags"):
                     miss = check_flags(root, task["must_flags"], task.get("flag_examples"))
                     if miss:

@@ -2,6 +2,12 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.34] - 2026-12-07
+
+### Fixed
+- A program that fails when its data dir does not exist yet ("unable to open database file") is a measured entry-point fault. The fix task gets the db module and the entry point. It passes only when the same failing call works with a data dir that does not exist.
+- A test that wrote `run_cli("x create --name Acme Motors")` had its value split by the shell, so the program rejected `Motors`. At run start, forge quotes such values in the acceptance tests, but only for words the CLI trace shows were rejected. Then it updates the test baseline.
+
 ## [0.5.33] - 2026-12-07
 
 ### Fixed
