@@ -937,6 +937,34 @@ def test_context_compaction_and_task_cap():
 results.append(("old tool output is compacted to fit the window, a task has a time cap", test_context_compaction_and_task_cap()))
 
 
+def test_rejected_options_found_and_checked():
+    import tempfile
+    t = ("16 call(s): error: unexpected argument '--data-dir' found   (e.g. args: --data-dir /tmp/x item add --name A)\n"
+         "3 call(s): error: unrecognized arguments: --format   (e.g. args: item list --format json)\n"
+         "1 call(s): Error: unknown flag: --verbose")
+    assert lf.unknown_flags(t) == ["--data-dir", "--format", "--verbose"]
+    ex = lf.flag_examples(t)
+    assert ex["--data-dir"] == "--data-dir /tmp/x item add --name A" and "--verbose" not in ex
+    d = pathlib.Path(tempfile.mkdtemp())
+    (d / "src").mkdir(); (d / "src/main.rs").write_text("#[derive(Parser)]\nstruct Cli {}\nfn main() {}\n")
+    (d / ".forge").mkdir(); (d / ".forge/CONTRACT.md").write_text("app serve [--data-dir DIR]\n")
+    f = lf.product_faults(d, t)
+    assert f["flags"] == ["--data-dir", "--format", "--verbose"] and "src/main.rs" in f["files"]
+    assert "accept the option" in f["title"] and "CONTRACT says:\napp serve [--data-dir DIR]" in f["report"]
+    task = lf.apply_faults({"id": "I1-T1"}, f)
+    assert task["must_flags"] and task["flag_examples"]["--format"] == "item list --format json"
+    assert "accepts the options" in lf.proof_text(task)
+    assert lf.quiet("warning: x\n  --> a.rs:1\nerror: unexpected argument '--a' found") == "error: unexpected argument '--a' found"
+    import forge_quality as fq
+    tr = d / "trace.jsonl"
+    tr.write_text('{"args": "a --x 1", "rc": 2, "said": "error: unexpected argument \'--x\' found"}\n' * 3
+                  + '{"args": "b", "rc": 1, "said": ""}\n')
+    out = fq.cli_errors(tr)
+    assert out.splitlines()[0].startswith("3 call(s): error: unexpected argument '--x' found") and "exit 1 with no output" in out
+    return True
+results.append(("options the program rejects are found in the tests' own calls and checked", test_rejected_options_found_and_checked()))
+
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.30"
+__version__ = "0.5.31"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -1940,7 +1940,7 @@ def inherit_proof(parent: dict, children: list[dict]):
             c["evidence"] = parent["evidence"]
         if parent.get("must_wire") or parent.get("must_serve"):
             c["files_owned"] = sorted(set(c.get("files_owned") or []) | set(parent.get("files_owned") or []))
-    for k in ("must_wire", "must_serve", "must_route", "raise_above"):
+    for k in ("must_wire", "must_serve", "must_route", "must_flags", "flag_examples", "raise_above"):
         if parent.get(k) is not None and parent.get(k) != []:
             children[-1][k] = parent[k]
 
@@ -1989,6 +1989,8 @@ def proof_text(task: dict) -> str:
         parts.append("the server answers " + ", ".join(task["must_route"]))
     if task.get("must_wire"):
         parts.append("the program knows the commands " + ", ".join(task["must_wire"]))
+    if task.get("must_flags"):
+        parts.append("the program accepts the options " + ", ".join(task["must_flags"]))
     if task.get("must_serve"):
         parts.append("the server listens on $PORT")
     if task.get("raise_above") is not None:
@@ -2454,7 +2456,7 @@ def probe_product(root: pathlib.Path, limit: int = 6) -> str:
             d = tempfile.mkdtemp(prefix="forge-probe-")
             rc, out, err = run_sh(f"DATA_DIR={d} DB_PATH={d}/app.db {cli} {a}", root, timeout=90)
             shutil.rmtree(d, ignore_errors=True)
-            lines.append(f"$ {cli} {a}\n-> exit {rc}: {((err or '').strip() + chr(10) + (out or '').strip()).strip()[:300]}")
+            lines.append(f"$ {cli} {a}\n-> exit {rc}: {quiet((err or '') + chr(10) + (out or ''))[:300]}")
     run = gate.get("run_cmd", "")
     if run:
         miss = check_serves(root, timeout=60)
@@ -2476,6 +2478,83 @@ def unwired_commands(text: str) -> list[str]:
         if name not in out:
             out.append(name)
     return out
+
+
+UNKNOWN_FLAG = re.compile(r"unexpected argument '(--?[\w-]+)' found|unrecognized arguments?:\s*(--?[\w-]+)|"
+                          r"unknown (?:flag|option|shorthand flag):?\s*'?(--?[\w-]+)|flag provided but not defined:\s*(-[\w-]+)|"
+                          r"[Nn]o such option:?\s*(--?[\w-]+)|error: unknown option '(--?[\w-]+)'")
+CLI_PARSER_MARK = re.compile(r"#\[derive\([^)]*Parser|#\[command|#\[arg\(|ArgumentParser\(|add_argument\(|"
+                             r"cobra\.Command|flag\.(?:String|Int|Bool)\(|\.option\(|yargs|commander")
+
+
+def unknown_flags(text: str) -> list[str]:
+    """Options the running program rejects, most frequent first."""
+    seen: dict[str, int] = {}
+    for m in UNKNOWN_FLAG.finditer(text or ""):
+        name = next(g for g in m.groups() if g)
+        if name not in ("--help", "-h"):
+            seen[name] = seen.get(name, 0) + 1
+    return sorted(seen, key=lambda k: -seen[k])
+
+
+BUILD_NOISE = re.compile(r"\s*(warning|\||-->|=|\d+\s*\||Compiling|Finished|Running|Blocking|\^)")
+
+
+def quiet(text: str) -> str:
+    """Program output without the compiler's warnings, so the real message comes first."""
+    return "\n".join(l for l in (text or "").splitlines() if l.strip() and not BUILD_NOISE.match(l))
+
+
+def flag_examples(text: str) -> dict[str, str]:
+    """For each rejected option, the arguments of one real failing call (from the acceptance CLI trace)."""
+    ex = {}
+    for line in (text or "").splitlines():
+        m = re.search(r"\(e\.g\. args: (.+)\)\s*$", line)
+        if m:
+            for f in unknown_flags(line):
+                ex.setdefault(f, m.group(1).strip())
+    return ex
+
+
+def flags_report(root: pathlib.Path, flags: list[str]) -> tuple[str, list[str]]:
+    """Where the CLI is parsed, and what CONTRACT says about each rejected option."""
+    texts = {str(rel): f.read_text(encoding="utf-8", errors="ignore") for f, rel in _source_files(root)}
+    parsers = [rel for rel, t in texts.items() if CLI_PARSER_MARK.search(t) and not TEST_PATH.search(rel)]
+    entries = [rel for rel, t in texts.items() if MAIN_MARK.search(t)]
+    files = sorted(set(parsers[:4]) | set(entries[:1]))
+    contract = forge_dir(root) / "CONTRACT.md"
+    said = []
+    if contract.exists():
+        for line in contract.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if any(f in line for f in flags):
+                said.append(line.strip()[:160])
+    report = (f"REJECTED OPTIONS: the tests pass {', '.join(flags)} and the real program answers that the option is "
+              "unknown, so every one of those tests fails before it checks anything. Add each option to the CLI parser, "
+              "where CONTRACT puts it (a global one such as a data dir must work before and after the subcommand), and use its value.")
+    if said:
+        report += "\nCONTRACT says:\n" + "\n".join(said[:6])
+    if files:
+        report += "\nThe CLI is parsed in: " + ", ".join(files)
+    return report, files
+
+
+def check_flags(root: pathlib.Path, flags: list[str], examples: dict | None = None, timeout: int = 60) -> str | None:
+    """Runs the real program the way a failing test did, plus --help so nothing is written.
+    None when it knows every option, else the evidence."""
+    cli = load_gate(root).get("cli_cmd", "")
+    if not cli or not flags:
+        return None
+    for flag in flags:
+        d = tempfile.mkdtemp(prefix="forge-flag-")
+        args = (examples or {}).get(flag) or f"{flag} {d}"
+        try:
+            rc, out, err = run_sh(f"{cli} {args} --help </dev/null", root, timeout=timeout)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        text = quiet((err or "") + "\n" + (out or ""))
+        if flag in unknown_flags(text):
+            return f"OPTION REJECTED: `{cli} {args} --help` says {flag} is unknown:\n{text.strip()[:600]}"
+    return None
 
 
 def _source_files(root: pathlib.Path):
@@ -2723,10 +2802,17 @@ def product_faults(root: pathlib.Path, evidence: str) -> dict:
             serve_report += f"\nEntry point {rel}:\n" + texts[rel][:1200]
         files = sorted(set(files) | {h.split(":", 1)[0] for h in hits} | {x for v in twins for x in v}
                        | {str(e) for e in entries[:1]})
+    flags = unknown_flags(evidence)
+    flag_report = ""
+    if flags:
+        flag_report, ffiles = flags_report(root, flags)
+        files = sorted(set(files) | set(ffiles))
     fixes = ([f"wire {', '.join(unwired)} into the dispatcher that main calls"] if unwired else []) + \
-            (["make the server listen on the port in $PORT"] if serving else [])
-    report = "\n\n".join(x for x in (wiring, serve_report) if x)
-    return {"report": report, "unwired": unwired, "serving": serving, "files": files,
+            (["make the server listen on the port in $PORT"] if serving else []) + \
+            ([f"accept the option {', '.join(flags)} in the CLI parser"] if flags else [])
+    report = "\n\n".join(x for x in (wiring, serve_report, flag_report) if x)
+    return {"report": report, "unwired": unwired, "serving": serving, "flags": flags,
+            "flag_examples": flag_examples(evidence) if flags else {}, "files": files,
             "title": ("Fix the entry point: " + " and ".join(fixes)) if fixes else ""}
 
 
@@ -2736,6 +2822,9 @@ def apply_faults(task: dict, faults: dict) -> dict:
         task["must_wire"] = faults["unwired"]
     if faults["serving"]:
         task["must_serve"] = True
+    if faults.get("flags"):
+        task["must_flags"] = faults["flags"]
+        task["flag_examples"] = faults.get("flag_examples") or {}
     task["evidence"] = faults["report"][:4000]   # its own field: rewrites and splits never drop it
     # The fix may live in a file the planner did not list: the evidence decides what the task may edit.
     task["files_owned"] = sorted(set(task.get("files_owned") or []) | set(faults["files"]))
@@ -2777,6 +2866,14 @@ def integration_check(root: pathlib.Path, api_url: str, model: str, stack: dict,
         cause, why = "product", f"{faults['title']}. {why}"[:300]
         if not [r for r in (obj.get("tasks") or []) if isinstance(r, dict) and r.get("title")]:
             obj["tasks"] = [{"title": faults["title"], "description": "", "files_owned": faults["files"], "verify_cmd": "true"}]
+    if cause == "product" and not [r for r in (obj.get("tasks") or []) if isinstance(r, dict) and r.get("title")]:
+        # The cause is known but no task came back: a cause with no task changes nothing, so plan one from the cause.
+        entry = [str(rel) for f, rel in _source_files(root) if MAIN_MARK.search(f.read_text(encoding="utf-8", errors="ignore"))][:1]
+        obj["tasks"] = [{"title": f"Fix the cause the acceptance tests show: {why[:120]}",
+                         "description": f"The Architect found why the acceptance tests stay flat: {why}\n"
+                                        f"Fix exactly that in the product, then run the program like the tests do.\n\n{probe[:1500]}",
+                         "files_owned": entry, "verify_cmd": "true"}]
+        log_event(root, "integration_fallback_task", {"n": n, "why": why[:160]})
     log_event(root, "integration_check", {"n": n, "cause": cause, "why": why})
     append_progress(root, f"Integration check {n}: acceptance stopped improving. Cause: {cause}. {why}")
     print(f"[forge] integration check {n}: cause={cause} {why}", flush=True)
@@ -3012,6 +3109,13 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 passed, last_err = execute_worker_node(root, api_url, worker_model, task, prior_error=last_err,
                                                        dep_context=dependency_context(root, tasks, task), lessons=lessons)
                 task["spent_s"] = round(task.get("spent_s", 0) + time.time() - t_try)
+                if passed and task.get("must_flags"):
+                    miss = check_flags(root, task["must_flags"], task.get("flag_examples"))
+                    if miss:
+                        rep, ffiles = flags_report(root, task["must_flags"])
+                        task["files_owned"] = sorted(set(task.get("files_owned") or []) | set(ffiles))
+                        passed, last_err = False, f"{miss}\n\n{rep}"
+                        print(f"[forge] {task['id']} passed its verify but the program still rejects {', '.join(task['must_flags'])}.", flush=True)
                 if passed and task.get("must_wire"):
                     # Compiling is not proof of wiring: the real program must know every command.
                     miss = check_wired(root, task["must_wire"])

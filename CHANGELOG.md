@@ -2,6 +2,14 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.31] - 2026-12-07
+
+### Fixed
+- All 79 acceptance tests failed because the CLI rejected `--data-dir`, and nothing saw it. The tests only checked the exit code, so the error text never reached forge. The harness now records what the program printed for every failing CLI call. Acceptance output ends with the most common errors and one example call for each.
+- Options the program rejects (clap, argparse, cobra, commander) are a measured product fault, like an unwired command. The fix task gets the CLI parser files and what CONTRACT says about each option. It passes only when the program accepts each option in the same call a failing test made.
+- The integration check found a cause in the product but planned no task, and the run went on unchanged. Now a cause with no task gets a fallback task built from the cause.
+- The product probe filters out compiler warnings, so the Architect sees the real error message.
+
 ## [0.5.30] - 2026-12-07
 
 ### Added

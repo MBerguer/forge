@@ -263,7 +263,22 @@ def run_cli(args="", input_text=None, timeout=60):
     env = {**os.environ, "DATA_DIR": tmp, "DB_PATH": os.path.join(tmp, "app.db")}
     p = subprocess.run(f"{CLI_CMD} {args}", shell=True, cwd=str(ROOT), env=env, input=input_text,
                        capture_output=True, text=True, timeout=timeout)
+    _trace(args, p.returncode, p.stderr or "", p.stdout or "")
     return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+
+def _trace(args, rc, err, out):
+    """forge reads what the program said to each failing call: a test that only checks the exit code hides it."""
+    path = os.environ.get("FORGE_CLI_TRACE")
+    if not path or rc == 0:
+        return
+    keep = [l for l in (err + "\n" + out).splitlines()
+            if l.strip() and not _re.match(r"\s*(warning|-->|\||=|\d+ \||Compiling|Finished|Running|Blocking)", l)]
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"args": args[:200], "rc": rc, "said": "\n".join(keep)[:400]}) + "\n")
+    except OSError:
+        pass
 '''
 
 
@@ -364,7 +379,10 @@ def run_acceptance(root: pathlib.Path, timeout: int = 1200) -> dict:
         return {"ok": True, "present": False, "passed": 0, "total": 0, "out": ""}
     install_harness(root)  # forge owns the harness: every run gets the current version
     cmd = ["python3", "-m", "unittest", "discover", "-s", ACCEPT_DIR, "-p", "test_*.py", "-t", ACCEPT_DIR]
-    p = subprocess.Popen(cmd, cwd=str(root), env=bin_env(root), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    trace = root / ".forge" / "cli_trace.jsonl"
+    trace.parent.mkdir(parents=True, exist_ok=True)
+    trace.write_text("", encoding="utf-8")
+    p = subprocess.Popen(cmd, cwd=str(root), env={**bin_env(root), "FORGE_CLI_TRACE": str(trace)}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
     try:
         out, _ = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -378,8 +396,27 @@ def run_acceptance(root: pathlib.Path, timeout: int = 1200) -> dict:
     if declared > r["total"]:  # tests that never ran (app did not start, import error) count as failed
         r["total"] = declared
     ok = p.returncode == 0 and r["total"] > 0 and r["passed"] == r["total"]
+    said = cli_errors(trace)
+    out = (out or "")[-20000:] + (("\n\nWHAT THE PROGRAM SAID TO THE FAILING CLI CALLS (most common first):\n" + said) if said else "")
     return {"ok": ok, "present": True, "passed": r["passed"], "total": r["total"], "restored": restored,
-            "import_error": r["import_error"], "out": (out or "")[-20000:]}
+            "import_error": r["import_error"], "out": out}
+
+
+def cli_errors(trace: pathlib.Path, limit: int = 8) -> str:
+    """The distinct first error lines of the failing CLI calls, with how many calls hit each."""
+    if not trace.exists():
+        return ""
+    count: dict[str, list] = {}
+    for line in trace.read_text(encoding="utf-8", errors="ignore").splitlines():
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        first = next((l.strip() for l in rec.get("said", "").splitlines() if l.strip()), f"exit {rec.get('rc')} with no output")
+        key = re.sub(r"\d+", "N", first)[:200]
+        count.setdefault(key, [0, first, rec.get("args", "")])[0] += 1
+    rows = sorted(count.values(), key=lambda v: -v[0])[:limit]
+    return "\n".join(f"{n} call(s): {first}   (e.g. args: {args[:240]})" for n, first, args in rows)
 
 
 # =========================
