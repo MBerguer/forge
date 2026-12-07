@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.31"
+__version__ = "0.5.32"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -523,6 +523,36 @@ def ensure_green_build(root: pathlib.Path, stack: dict, state: dict) -> dict | N
     log_event(root, "build_broken", {"id": fix["id"], "files": files})
     append_progress(root, f"The last commit does not build. Added `{fix['id']}` to fix it first.")
     print(f"[forge] the last commit does not build; {fix['id']} fixes it first", flush=True)
+    return fix
+
+
+ENTRY_KEYS = ("must_flags", "must_wire", "must_serve")
+
+
+def ensure_entry_point(root: pathlib.Path, stack: dict, state: dict) -> dict | None:
+    """At the start of every run: when the acceptance tests show the program rejects how they call it (unknown
+    option, unwired command, no server), fixing that comes first. Otherwise it waits behind whatever task is
+    stuck, and every test keeps failing on the same first line."""
+    tasks = state.get("tasks") or []
+    if not tasks or not fq.acceptance_files(root):
+        return None
+    if any(t["status"] in ("pending", "in_progress") and any(t.get(k) for k in ENTRY_KEYS) for t in tasks):
+        return None
+    ar = fq.run_acceptance(root)
+    faults = product_faults(root, ar.get("out", ""))
+    if not faults["title"]:
+        return None
+    n = sum(1 for t in tasks if t.get("entry_fix")) + 1
+    fix = apply_faults({"id": f"E{n}", "title": faults["title"],
+                        "description": "The acceptance tests call the program in a way it rejects, so they fail before "
+                                       "they check anything. Fix only the entry point, as CONTRACT describes it.",
+                        "depends_on": [], "files_owned": [], "verify_cmd": build_cmd(root, stack) or "true", "depth": 0,
+                        "status": "pending", "attempts": 0, "max_attempts": 3, "entry_fix": True}, faults)
+    at = next((i for i, t in enumerate(tasks) if t["status"] in ("pending", "in_progress")), len(tasks))
+    tasks[at:at] = unique_ids([fix], tasks)
+    log_event(root, "entry_point_broken", {"id": fix["id"], "title": faults["title"][:160], "passed": ar.get("passed", 0)})
+    append_progress(root, f"The acceptance tests show: {faults['title']}. Added `{fix['id']}` to fix it first.")
+    print(f"[forge] {faults['title']}; {fix['id']} fixes it first", flush=True)
     return fix
 
 
@@ -2982,7 +3012,8 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
             log_event(root, "tree_cleaned", {"id": "startup"})
             print("[forge] the tree had uncommitted edits from an earlier run; reset to the last commit", flush=True)
         state = load_tasks(root)
-        ensure_green_build(root, stack, state)
+        if not ensure_green_build(root, stack, state):
+            ensure_entry_point(root, stack, state)
         audit_routes(root, state)
         save_tasks(root, state)
 

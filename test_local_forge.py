@@ -965,6 +965,28 @@ def test_rejected_options_found_and_checked():
 results.append(("options the program rejects are found in the tests' own calls and checked", test_rejected_options_found_and_checked()))
 
 
+def test_entry_point_fault_goes_first():
+    import tempfile
+    d = pathlib.Path(tempfile.mkdtemp())
+    (d / "src").mkdir(); (d / "src/main.rs").write_text("#[derive(Parser)]\nstruct Cli {}\nfn main() {}\n")
+    (d / ".forge").mkdir()
+    saved = lf.fq.acceptance_files, lf.fq.run_acceptance
+    try:
+        lf.fq.acceptance_files = lambda r: [d / "acceptance/test_x.py"]
+        lf.fq.run_acceptance = lambda r: {"passed": 0, "total": 5, "out": "4 call(s): error: unexpected argument '--data-dir' found   (e.g. args: --data-dir /t a list)"}
+        state = {"tasks": [{"id": "T1", "status": "done"}, {"id": "T2", "status": "in_progress"}, {"id": "T3", "status": "pending"}]}
+        fix = lf.ensure_entry_point(d, {"id": "rust", "gate": []}, state)
+        assert fix and [t["id"] for t in state["tasks"]] == ["T1", fix["id"], "T2", "T3"]
+        assert fix["must_flags"] == ["--data-dir"] and fix["flag_examples"]["--data-dir"] == "--data-dir /t a list"
+        assert lf.ensure_entry_point(d, {"id": "rust", "gate": []}, state) is None   # one fix at a time
+        lf.fq.run_acceptance = lambda r: {"passed": 5, "total": 5, "out": "OK"}
+        assert lf.ensure_entry_point(d, {"id": "rust", "gate": []}, {"tasks": [{"id": "T1", "status": "pending"}]}) is None
+    finally:
+        lf.fq.acceptance_files, lf.fq.run_acceptance = saved
+    return True
+results.append(("an entry-point fault the tests show goes before the stuck task", test_entry_point_fault_goes_first()))
+
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

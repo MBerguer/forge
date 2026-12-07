@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.32] - 2026-12-07
+
+### Fixed
+- An entry-point fault the acceptance tests show (an option the CLI rejects, an unwired command, no server on $PORT) waited behind a stuck task, because the integration check only runs after a task finishes. Every run now checks this at start. When the build is green and the tests show such a fault, an `E` task to fix it goes first, before the stuck task.
+
 ## [0.5.31] - 2026-12-07
 
 ### Fixed
