@@ -2,6 +2,19 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.35] - 2026-12-07
+
+### Fixed
+- Acceptance stayed at 4/79 while tasks finished. About 20 failures came from the test harness, and the product was fine.
+  - `run_cli` now takes `data_dir=` and `env=`. `App.run_cmd` and `App.run_cli` call the CLI.
+  - The harness parses a JSON body even when the server sends no JSON Content-Type.
+  - `run_cli` drops cargo warnings and build steps from stderr, so text checks see only what the program printed.
+- The quoter now reads every string literal with Python's tokenizer. It catches calls built from several literals and files with apostrophes in comments.
+- The quote fix is committed at once. Before, a failed task rolled the tree back and lost it.
+
+### Added
+- The acceptance report has a "WHY THE TESTS FAIL" section: the error line of each failing test, grouped, most common first. A test that misuses the harness API is marked.
+
 ## [0.5.34] - 2026-12-07
 
 ### Fixed

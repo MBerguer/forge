@@ -1035,6 +1035,40 @@ def test_data_dir_fault_and_split_values():
 results.append(("a missing data dir is a product fault, split test values get quoted", test_data_dir_fault_and_split_values()))
 
 
+def test_harness_api_variants_and_failure_groups():
+    import tempfile, json as j
+    import forge_quality as fq
+    d = pathlib.Path(tempfile.mkdtemp()); (d / ".forge").mkdir(); (d / "acceptance").mkdir()
+    (d / "server.py").write_text("import os,http.server\nclass H(http.server.BaseHTTPRequestHandler):\n  def do_GET(s):\n"
+                                 "    s.send_response(200);s.send_header('Content-Type','text/plain');s.end_headers();s.wfile.write(b'{\"id\": 7}')\n"
+                                 "http.server.HTTPServer(('127.0.0.1',int(os.environ['PORT'])),H).serve_forever()\n")
+    (d / "cli.sh").write_text("printf 'warning: unused\\n  --> src/a.rs:1:1\\n   |\\n\\n   Compiling x v0.1\\n' >&2; echo \"dir=$DATA_DIR\"; echo real err >&2\n")
+    (d / ".forge/gate.json").write_text(j.dumps({"run_cmd": "python3 server.py", "cli_cmd": "sh cli.sh"}))
+    (d / "acceptance/test_a.py").write_text(
+        "from _forge_harness import AppTest, run_cli\n"
+        "class A(AppTest):\n"
+        "    def test_json_sniffed(self):\n        self.assertEqual(self.app.get('/')[1]['id'], 7)\n"
+        "    def test_cli_kwargs(self):\n        rc, out = run_cli(['x'], data_dir='/tmp/given')\n"
+        "        self.assertEqual(out, 'dir=/tmp/given\\nreal err\\n')\n"
+        "        self.assertEqual(self.app.run_cmd('x', data_dir='/tmp/g2')[1].split()[0], 'dir=/tmp/g2')\n"
+        "    def test_fails(self):\n        self.assertEqual(501, 201)\n")
+    r = fq.run_acceptance(d)
+    assert (r["passed"], r["total"]) == (2, 3), r["out"][-800:]
+    assert "WHY THE TESTS FAIL" in r["out"] and "1 test(s): AssertionError: 501 != 201" in r["out"]
+    g = fq.failure_groups("TypeError: run_cli() got an unexpected keyword argument 'x'\nTypeError: run_cli() got an unexpected keyword argument 'y'\n")
+    assert g.startswith("2 test(s)") and "misuses the harness" in g
+    # the quoter reads every literal: values in calls built from several literals and comments with apostrophes
+    (d / "acceptance/test_a.py").write_text("# the customer's call\nrun_cli(\n    'c add --name Bob Jones --phone 1 '\n"
+                                            "    f'--note x')\nrun_cli(f\"s add --name Jane Smith\")\n")
+    tr = d / ".forge/t.jsonl"
+    tr.write_text("".join(j.dumps({"said": f"error: unexpected argument '{w}' found"}) + "\n" for w in ("Jones", "Smith")))
+    assert fq.quote_split_values(d, tr) == ["test_a.py: --name Bob Jones", "test_a.py: --name Jane Smith"]
+    txt = (d / "acceptance/test_a.py").read_text()
+    assert '--name "Bob Jones" --phone' in txt and "--name 'Jane Smith'\")" in txt
+    return True
+results.append(("the harness takes data_dir and run_cmd, sniffs JSON, hides cargo noise, groups failures", test_harness_api_variants_and_failure_groups()))
+
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

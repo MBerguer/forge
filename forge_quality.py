@@ -13,6 +13,7 @@ No dependency on local_forge, so it can be imported from anywhere.
 """
 
 import json
+import io, tokenize
 import os
 import pathlib
 import re
@@ -174,12 +175,18 @@ class App:
 
     @staticmethod
     def _parse(content, ctype):
-        if "json" in (ctype or ""):
+        looks = (content or b"").lstrip()[:1] in (b"{", b"[")  # JSON sent without a JSON Content-Type
+        if "json" in (ctype or "") or looks:
             try:
                 return json.loads(content or b"null")
             except ValueError:
                 return content
         return content
+
+    def run_cmd(self, args="", **kw):  # tests sometimes call the CLI through the app object
+        return run_cli(args, **kw)
+
+    run_cli = run_cmd
 
     def get(self, path, **kw):
         return self.request("GET", path, **kw)
@@ -265,7 +272,28 @@ unittest.TestCase.data_dir = property(lambda self: self.__dict__.get("_forge_dat
                                       lambda self, v: self.__dict__.__setitem__("_forge_data_dir", v))
 
 
-def run_cli(args="", input_text=None, timeout=60):
+_CARGO_DIAG = _re.compile(r"^(warning|error)(\[\w+\])?: ")
+_CARGO_MORE = _re.compile(r"^\s*(-->|\||=|\d+\s*\||\.\.\.)|^\s*$")
+_CARGO_STEP = _re.compile(r"^\s*(Compiling|Finished|Running|Blocking|Building|Checking|Fresh) |^warning: `[^`]+` \(.*\) generated ")
+
+
+def _quiet(err):
+    """Drop the build tool's own chatter (cargo warnings and steps) from stderr: tests read what the program said."""
+    keep, skipping = [], False
+    for l in (err or "").splitlines():
+        if _CARGO_STEP.match(l):
+            continue
+        if _CARGO_DIAG.match(l) and not l.startswith("error: "):
+            skipping = True
+            continue
+        if skipping and _CARGO_MORE.match(l):
+            continue
+        skipping = False
+        keep.append(l)
+    return "\n".join(keep) + ("\n" if keep else "")
+
+
+def run_cli(args="", input_text=None, timeout=60, data_dir=None, env=None, **_ignored):
     if not CLI_CMD:
         raise RuntimeError("no cli_cmd in .forge/gate.json")
     if isinstance(args, (list, tuple)):   # run_cli(["lead", "add", "--name", "Ann Lee"]) quotes each item
@@ -273,12 +301,12 @@ def run_cli(args="", input_text=None, timeout=60):
     args = (args or "").strip()
     if _PROG and (args == _PROG or args.startswith(_PROG + " ")):
         args = args[len(_PROG):].lstrip()  # tests often repeat the program name: run_cli("app add x")
-    tmp = _cli_data_dir()
-    env = {**os.environ, "DATA_DIR": tmp, "DB_PATH": os.path.join(tmp, "app.db")}
+    tmp = str(data_dir) if data_dir else _cli_data_dir()
+    env = {**os.environ, "DATA_DIR": tmp, "DB_PATH": os.path.join(tmp, "app.db"), **(env or {})}
     p = subprocess.run(f"{CLI_CMD} {args}", shell=True, cwd=str(ROOT), env=env, input=input_text,
                        capture_output=True, text=True, timeout=timeout)
     _trace(args, p.returncode, p.stderr or "", p.stdout or "")
-    return p.returncode, (p.stdout or "") + (p.stderr or "")
+    return p.returncode, (p.stdout or "") + _quiet(p.stderr)
 
 
 def _trace(args, rc, err, out):
@@ -411,7 +439,8 @@ def run_acceptance(root: pathlib.Path, timeout: int = 1200) -> dict:
         r["total"] = declared
     ok = p.returncode == 0 and r["total"] > 0 and r["passed"] == r["total"]
     said = cli_errors(trace)
-    out = (out or "")[-20000:] + (("\n\nWHAT THE PROGRAM SAID TO THE FAILING CLI CALLS (most common first):\n" + said) if said else "")
+    why = failure_groups(out or "")
+    out = (out or "")[-20000:] + (("\n\nWHY THE TESTS FAIL (most common first):\n" + why) if why else "") + (("\n\nWHAT THE PROGRAM SAID TO THE FAILING CLI CALLS (most common first):\n" + said) if said else "")
     return {"ok": ok, "present": True, "passed": r["passed"], "total": r["total"], "restored": restored,
             "import_error": r["import_error"], "out": out}
 
@@ -432,26 +461,57 @@ def quote_split_values(root: pathlib.Path, trace: pathlib.Path) -> list[str]:
     if not bad:
         return []
     fixed = []
-    value = re.compile(r"(--[\w-]+) ([^\s'\"{}-][^\s'\"{}]*(?: [^\s'\"{}-][^\s'\"{}]*)+)(?= --|$)")
+    value = re.compile(r"(--[\w-]+) ([^\s'\"{}-][^\s'\"{}]*(?: [^\s'\"{}-][^\s'\"{}]*)+)(?= --|\s*[\"']?$)")
     for f in acceptance_files(root):
         text = f.read_text(encoding="utf-8")
 
-        def fix_call(m):
-            q = "'" if m.group(2) == '"' else '"'
-            body = m.group(3)
-
-            def fix_value(v):
-                if not set(v.group(2).split()) & bad:
-                    return v.group(0)
-                fixed.append(f"{f.name}: {v.group(1)} {v.group(2)}")
-                return f"{v.group(1)} {q}{v.group(2)}{q}"
-            return m.group(1) + m.group(2) + value.sub(fix_value, body) + m.group(2)
-        new = re.sub(r"(run_cli\(\s*f?)([\"'])((?:(?!\2).)*)\2", fix_call, text)
-        if new != text:
-            f.write_text(new, encoding="utf-8")
+        def fix_value(v, q):
+            if not set(v.group(2).split()) & bad:
+                return v.group(0)
+            fixed.append(f"{f.name}: {v.group(1)} {v.group(2)}")
+            return f"{v.group(1)} {q}{v.group(2)}{q}"
+        # Python's tokenizer finds every string literal: calls are often built from several literals and comments
+        # hold apostrophes, so a regex over the source pairs the wrong quotes
+        edits = []
+        try:
+            lines = text.splitlines(keepends=True)
+            offs = [0]
+            for l in lines:
+                offs.append(offs[-1] + len(l))
+            for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+                lit = tok.string
+                if tok.type != tokenize.STRING or " --" not in " " + lit or lit.lstrip("rRbBuUfF")[:3] in ('"""', "'''"):
+                    continue
+                q = "'" if lit.endswith('"') else '"'
+                new = value.sub(lambda v: fix_value(v, q), lit)
+                if new != lit:
+                    start = offs[tok.start[0] - 1] + tok.start[1]
+                    edits.append((start, start + len(lit), new))
+        except (tokenize.TokenError, SyntaxError, IndentationError):
+            continue
+        if edits:
+            for a, b, new in reversed(edits):
+                text = text[:a] + new + text[b:]
+            f.write_text(text, encoding="utf-8")
     if fixed:
         save_baseline(root)
     return fixed
+
+
+FAIL_LINE = re.compile(r"^(AssertionError|[A-Z]\w*(Error|Exception))\b.*$", re.M)
+HARNESS_MISUSE = re.compile(r"unexpected keyword argument|object has no attribute|takes \d+ positional argument|missing \d+ required positional")
+
+
+def failure_groups(out: str, limit: int = 10) -> str:
+    """The last error line of every failing test, grouped: one product gap often explains many failures."""
+    count: dict[str, list] = {}
+    for m in FAIL_LINE.finditer(out):
+        line = m.group(0).strip()
+        key = re.sub(r"\d{4,}", "N", re.sub(r"'[^']*'", "'X'", line))[:160]
+        count.setdefault(key, [0, line])[0] += 1
+    rows = sorted(count.values(), key=lambda v: -v[0])[:limit]
+    tag = lambda l: " [the test misuses the harness API: fix the test]" if HARNESS_MISUSE.search(l) else ""
+    return "\n".join(f"{n} test(s): {line[:200]}{tag(line)}" for n, line in rows)
 
 
 def cli_errors(trace: pathlib.Path, limit: int = 8) -> str:

@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.34"
+__version__ = "0.5.35"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -544,6 +544,8 @@ def ensure_entry_point(root: pathlib.Path, stack: dict, state: dict) -> dict | N
         log_event(root, "acceptance_quoted", {"calls": fixed})
         append_progress(root, f"Quoted {len(fixed)} multi-word values in acceptance CLI calls (the shell split them).")
         print(f"[forge:qa] quoted {len(fixed)} multi-word option values the shell split in acceptance tests", flush=True)
+        # commit now: a failed task rolls the tree back to HEAD, and an uncommitted fix would be lost
+        git_commit_all(root, f"forge(qa): quote {len(fixed)} multi-word option values in acceptance tests")
         ar = fq.run_acceptance(root)
     faults = product_faults(root, ar.get("out", ""))
     if not faults["title"]:
