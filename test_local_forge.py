@@ -902,6 +902,23 @@ def test_gate_rejects_in_memory_store():
 results.append(("the gate fails while product code keeps data in memory", test_gate_rejects_in_memory_store()))
 
 
+def test_budget_extension():
+    T = lambda i, st: {"id": i, "status": st}
+    tasks = [T("T1", "split"), T("T1.1", "done"), T("T1.2", "done"), T("T2", "done"), T("T3", "split"),
+             T("T3.1", "done"), T("T3.2", "pending"), T("T4", "pending")]
+    assert fa.top_progress(tasks) == (2, 2)
+    h, why = fa.extension_hours(tasks, 4.0, gained_tasks=1, gained_acc=0, extensions=0)
+    assert h == 4.6 and "2 left" in why
+    assert fa.extension_hours(tasks, 4.0, 0, 0, 0)[0] == 0
+    assert fa.extension_hours(tasks, 4.0, 0, 3, 0)[0] == 4.6
+    assert fa.extension_hours(tasks, 4.0, 1, 0, fa.MAX_EXTENSIONS)[0] == 0
+    assert fa.extension_hours([T("T1", "pending")], 3.0, 1, 0, 0) == (6.0, "no top task complete yet, 1 left, a default of 6 h")
+    assert fa.extension_hours([T("T1", "done")], 3.0, 1, 0, 0)[0] == 0
+    assert fa.extension_hours(tasks, 40.0, 1, 0, 0)[0] == fa.MAX_EXTEND_HOURS
+    return True
+results.append(("the supervisor extends a used budget while the run makes progress", test_budget_extension()))
+
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

@@ -40,6 +40,8 @@ MAX_CRASH_RESTARTS = 8
 BACKOFF_BASE = float(os.environ.get("FORGE_BACKOFF_BASE", "30"))  # seconds; doubles per crash, capped at 10 min
 MAX_UNBLOCKS = 2  # blocked runs in a row that finish no task; a run that makes progress resets the count
 MAX_ACCEPT_RETRIES = 1  # fix sets in a row that do not raise the acceptance score
+MAX_EXTENSIONS = int(os.environ.get("FORGE_MAX_EXTENSIONS", "3"))  # budget extensions while the run keeps making progress
+MAX_EXTEND_HOURS = 12.0  # one extension never asks for more than this
 MAX_REPLANS = 3  # after the retries run out, the Architect re-plans the blocked part, while at least half an hour is left
 
 
@@ -550,6 +552,53 @@ def stalled(project: pathlib.Path, log: pathlib.Path, minutes: float) -> bool:
     return time.time() - newest > minutes * 60
 
 
+def top_progress(tasks: list[dict]) -> tuple[int, int]:
+    """(complete, open) top-level tasks. A split task is complete when every task under it is done."""
+    def complete(t):
+        if t.get("status") == "done":
+            return True
+        if t.get("status") != "split":
+            return False
+        kids = [k for k in tasks if k["id"].startswith(t["id"] + ".")]
+        return bool(kids) and all(k.get("status") in ("done", "split") for k in kids)
+    top = [t for t in tasks if "." not in t["id"]]
+    done = sum(1 for t in top if complete(t))
+    return done, len(top) - done
+
+
+def run_hours(project: pathlib.Path) -> float:
+    """Hours the runs of this project really worked, from the event log."""
+    total = 0.0
+    p = project / ".forge" / "events.jsonl"
+    if p.exists():
+        for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if '"run_finished"' in line:
+                try:
+                    total += float(json.loads(line).get("minutes", 0)) / 60
+                except (ValueError, TypeError):
+                    pass
+    return total
+
+
+def extension_hours(tasks: list[dict], hours_worked: float, gained_tasks: int, gained_acc: int,
+                    extensions: int) -> tuple[float, str]:
+    """When the budget runs out: how many more hours to give, and why. 0 means stop."""
+    done, left = top_progress(tasks)
+    if not left:
+        return 0.0, "no open task left"
+    if extensions >= MAX_EXTENSIONS:
+        return 0.0, f"already extended {extensions} times"
+    if gained_tasks <= 0 and gained_acc <= 0:
+        return 0.0, "the last budget finished no task and raised no acceptance test, so more time would be wasted"
+    if done and hours_worked > 0:
+        est = left * hours_worked / done * 1.15
+        why = f"{done} top task(s) took {hours_worked:.1f} h, {left} left, so about {est:.1f} h"
+    else:
+        est = 6.0
+        why = f"no top task complete yet, {left} left, a default of {est:.0f} h"
+    return round(min(MAX_EXTEND_HOURS, max(1.0, est)), 2), why
+
+
 def cmd_supervise(args) -> int:
     lf = _lf()
     project = pathlib.Path(args.dir).resolve()
@@ -599,7 +648,27 @@ def cmd_supervise(args) -> int:
     # A resumed project may hold blocked nodes from an earlier run: give them a fresh ladder on the first run.
     replan_next = False
     unblock_next = any(t.get("status") == "blocked" for t in read_json(project / ".forge" / "tasks.json", {}).get("tasks") or [])
-    while time.time() < deadline:
+    win_done, win_acc = done_count(project), best_acceptance(project)
+    sup.setdefault("extensions", 0)
+
+    def extend() -> bool:
+        """The budget ran out: look at the work left and the pace so far, and add time while the run moves."""
+        nonlocal deadline, win_done, win_acc
+        tasks = read_json(project / ".forge" / "tasks.json", {}).get("tasks") or []
+        hours, why = extension_hours(tasks, run_hours(project), done_count(project) - win_done,
+                                     best_acceptance(project) - win_acc, sup.get("extensions", 0))
+        if args.no_extend or hours <= 0:
+            note(f"budget used, no extension: {'turned off' if args.no_extend else why}")
+            return False
+        sup["extensions"] = sup.get("extensions", 0) + 1
+        deadline = time.time() + hours * 3600
+        win_done, win_acc = done_count(project), best_acceptance(project)
+        lf.log_event(project, "budget_extended", {"hours": hours, "why": why, "n": sup["extensions"]})
+        note(f"budget used, extended by {hours} h ({sup['extensions']}/{MAX_EXTENSIONS}): {why}")
+        save(deadline_ts=deadline)
+        return True
+
+    while time.time() < deadline or extend():
         if not ensure_llm(api):
             save(phase="waiting_llm")
             time.sleep(60)
@@ -644,6 +713,8 @@ def cmd_supervise(args) -> int:
             sup["accept_retries"] = 0
         action, why = decide(code, sup)
         save(last_exit=code, last_decision=f"{action}: {why}")
+        if action == "finish" and code == lf.EXIT_BUDGET and extend():
+            continue
         if action == "finish":
             note(f"finished: {why}")
             save(state="finished", phase="done" if code == 0 else why, child_pid=None)
@@ -747,7 +818,8 @@ def cmd_bench(args) -> int:
             lf.save_stack(project, stack)
             print(f"[bench] {idea.stem} on {stack} ({args.hours} h budget)...", flush=True)
             t0 = time.time()
-            subprocess.run([sys.executable, str(LF_PATH), "supervise", "--dir", str(project), "--hours", str(args.hours)],
+            subprocess.run([sys.executable, str(LF_PATH), "supervise", "--dir", str(project), "--hours", str(args.hours),
+                            "--no-extend"],
                            cwd=str(project), stdout=(project / ".forge" / "supervisor.log").open("ab"), stderr=subprocess.STDOUT)
             row = {"run": run_id, "pipeline": git_rev, "idea": idea.stem, "stack": stack, "dir": str(project),
                    **bench_metrics(project, (time.time() - t0) / 60)}
@@ -806,5 +878,6 @@ def add_commands(sub):
     p.add_argument("--dir", required=True)
     p.add_argument("--hours", type=float, default=DEFAULT_HOURS)
     p.add_argument("--continuous", action="store_true")
+    p.add_argument("--no-extend", action="store_true", help="stop when the budget is used, even with work left")
     p.add_argument("--stall-minutes", type=float, default=STALL_MINUTES)
     p.set_defaults(auto_handler=cmd_supervise)

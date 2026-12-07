@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.29] - 2026-12-07
+
+### Added
+- The supervisor extends a used budget by itself. It counts the top tasks left and the hours each finished top task took, adds 15%, and gives that much more time (1 to 12 hours). It only extends when the last budget finished a task or raised the acceptance score, and at most 3 times (`FORGE_MAX_EXTENSIONS`). Each extension is logged as a `budget_extended` event. `supervise --no-extend` turns it off, and the bench always uses it.
+
 ## [0.5.28] - 2026-12-07
 
 ### Fixed
