@@ -886,6 +886,22 @@ def test_owned_file_on_request_and_fake_store():
 results.append(("a product file asked for twice is granted, in-memory stores are flagged", test_owned_file_on_request_and_fake_store()))
 
 
+def test_gate_rejects_in_memory_store():
+    import tempfile
+    d = pathlib.Path(tempfile.mkdtemp())
+    (d / "src").mkdir()
+    (d / "src/db.rs").write_text("pub fn open(p: &str) {}\n")
+    (d / "src/server.rs").write_text("fn s(){ let c = Connection::open_in_memory(); }\n")
+    stack = {"id": "none", "gate": []}
+    ok, out = lf.run_gate(d, stack)
+    assert not ok and out.startswith("IN-MEMORY STORE") and "src/server.rs:1:" in out
+    assert lf.store_files(d) == ["src/db.rs", "src/server.rs"]
+    (d / "src/server.rs").write_text("fn s(){}\n#[cfg(test)]\nmod t { fn b(){ Connection::open_in_memory(); } }\n")
+    assert lf.run_gate(d, stack)[0]
+    return True
+results.append(("the gate fails while product code keeps data in memory", test_gate_rejects_in_memory_store()))
+
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

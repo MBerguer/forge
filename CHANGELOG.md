@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.28] - 2026-12-07
+
+### Fixed
+- The worker ignored the in-memory database warning, so the server lost its data between requests and no acceptance test could pass. The project gate now fails while product code opens an in-memory database. The task gets the offending files and the db module, and must open the real database file.
+
 ## [0.5.27] - 2026-12-06
 
 ### Fixed

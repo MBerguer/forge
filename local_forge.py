@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.27"
+__version__ = "0.5.28"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -436,6 +436,12 @@ def run_gate(root: pathlib.Path, stack: dict, include_smoke: bool = False) -> tu
         fake = find_fake_pass(combined)
         if fake:
             return False, f"$ {cmd}\nexit 0, but the output shows a check that did not really run: '{fake}'\n" + combined[-800:]
+    fakes = fake_stores(root)
+    if fakes:   # the program forgets everything on exit, so no create-then-read check can ever pass
+        return False, ("IN-MEMORY STORE: product code keeps its data in an in-memory database, so the data is "
+                       "lost between commands and requests. Open the real database file (DATA_DIR / DB_PATH) "
+                       "through the project's db module at each of these lines:\n" +
+                       "\n".join(f"{f}:{i}: {t}" for f, i, t in fakes[:8]))
     if stack.get("id") == "rust":
         orphans = rust_orphans(root)
         if orphans:
@@ -694,6 +700,23 @@ def fake_store_lines(rel: str, text: str) -> list[int]:
         if FAKE_STORE_RX.search(line):
             hits.append(i)
     return hits
+
+
+def fake_stores(root: pathlib.Path) -> list[tuple[str, int, str]]:
+    hits = []
+    for f, rel in _source_files(root):
+        text = f.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        hits += [(str(rel), i, lines[i - 1].strip()) for i in fake_store_lines(str(rel), text)]
+    return hits
+
+
+def store_files(root: pathlib.Path) -> list[str]:
+    """The fake-store files plus the db module they should call."""
+    files = {f for f, _, _ in fake_stores(root)}
+    files |= {str(rel) for _, rel in _source_files(root)
+              if re.search(r"(^|/)(db|database|store|storage|repo)\.\w+$|(^|/)(db|database)/", str(rel))}
+    return sorted(files)
 
 
 def fake_store_warning(rel: str, text: str) -> str:
@@ -2954,6 +2977,8 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                             parents |= {str(pathlib.Path(o).parent / "mod.rs") for o in rust_orphans(root)
                                         if pathlib.Path(o).parent.name != "src"}
                             task["files_owned"] = sorted(set(task.get("files_owned") or []) | parents)
+                        if gate_out.startswith("IN-MEMORY STORE"):
+                            task["files_owned"] = sorted(set(task.get("files_owned") or []) | set(store_files(root)))
                         log_event(root, "gate_failed", {"id": task["id"], "stack": stack["id"]})
                         print(f"[forge] {task['id']} passed its verify but the project gate failed.", flush=True)
                 task_ar = None
