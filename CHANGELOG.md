@@ -2,6 +2,12 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.33] - 2026-12-07
+
+### Fixed
+- About 45 acceptance tests failed inside forge's own harness before they reached the product. A test that overrides `setUpClass` or `setUp` without `super()` now still gets `self.app`: the app starts on first use and stops with its class. A test may now set `self.data_dir`, which was a read-only property.
+- The rejected-option check tried one call per option, so `--data-dir` before the subcommand passed while it still failed after it. It now tries up to 4 real failing calls per option, with different shapes, from the acceptance CLI trace.
+
 ## [0.5.32] - 2026-12-07
 
 ### Fixed

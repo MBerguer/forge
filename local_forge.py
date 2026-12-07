@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.32"
+__version__ = "0.5.33"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -2535,14 +2535,43 @@ def quiet(text: str) -> str:
     return "\n".join(l for l in (text or "").splitlines() if l.strip() and not BUILD_NOISE.match(l))
 
 
-def flag_examples(text: str) -> dict[str, str]:
-    """For each rejected option, the arguments of one real failing call (from the acceptance CLI trace)."""
-    ex = {}
+def call_shape(args: str) -> str:
+    """Where the options sit in a call: subcommand words and option names, values dropped."""
+    out, skip = [], False
+    for tok in args.split():
+        if tok.startswith("-"):
+            out.append(tok.split("=")[0])
+            skip = "=" not in tok
+        elif skip:
+            skip = False
+        elif not out or not out[-1].startswith("-"):
+            out.append(tok)
+    return " ".join(out)
+
+
+def flag_examples(text: str, trace: pathlib.Path | None = None, per_flag: int = 4) -> dict[str, list[str]]:
+    """For each rejected option, real failing calls with different shapes (option before or after the
+    subcommand, other subcommands), from the summary text and the acceptance CLI trace."""
+    calls = []
     for line in (text or "").splitlines():
         m = re.search(r"\(e\.g\. args: (.+)\)\s*$", line)
         if m:
-            for f in unknown_flags(line):
-                ex.setdefault(f, m.group(1).strip())
+            calls.append((line, m.group(1).strip()))
+    if trace and trace.exists():
+        for line in trace.read_text(encoding="utf-8", errors="ignore").splitlines():
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            calls.append((rec.get("said", ""), rec.get("args", "")))
+    ex: dict[str, list[str]] = {}
+    shapes: dict[str, set] = {}
+    for said, args in calls:
+        for f in unknown_flags(said):
+            sh = call_shape(args)
+            if sh not in shapes.setdefault(f, set()) and len(ex.get(f, [])) < per_flag:
+                shapes[f].add(sh)
+                ex.setdefault(f, []).append(args)
     return ex
 
 
@@ -2576,14 +2605,15 @@ def check_flags(root: pathlib.Path, flags: list[str], examples: dict | None = No
         return None
     for flag in flags:
         d = tempfile.mkdtemp(prefix="forge-flag-")
-        args = (examples or {}).get(flag) or f"{flag} {d}"
+        got = (examples or {}).get(flag) or [f"{flag} {d}"]
         try:
-            rc, out, err = run_sh(f"{cli} {args} --help </dev/null", root, timeout=timeout)
+            for args in ([got] if isinstance(got, str) else got):
+                rc, out, err = run_sh(f"{cli} {args} --help </dev/null", root, timeout=timeout)
+                text = quiet((err or "") + "\n" + (out or ""))
+                if flag in unknown_flags(text):
+                    return f"OPTION REJECTED: `{cli} {args} --help` says {flag} is unknown:\n{text.strip()[:600]}"
         finally:
             shutil.rmtree(d, ignore_errors=True)
-        text = quiet((err or "") + "\n" + (out or ""))
-        if flag in unknown_flags(text):
-            return f"OPTION REJECTED: `{cli} {args} --help` says {flag} is unknown:\n{text.strip()[:600]}"
     return None
 
 
@@ -2842,7 +2872,7 @@ def product_faults(root: pathlib.Path, evidence: str) -> dict:
             ([f"accept the option {', '.join(flags)} in the CLI parser"] if flags else [])
     report = "\n\n".join(x for x in (wiring, serve_report, flag_report) if x)
     return {"report": report, "unwired": unwired, "serving": serving, "flags": flags,
-            "flag_examples": flag_examples(evidence) if flags else {}, "files": files,
+            "flag_examples": flag_examples(evidence, forge_dir(root) / "cli_trace.jsonl") if flags else {}, "files": files,
             "title": ("Fix the entry point: " + " and ".join(fixes)) if fixes else ""}
 
 

@@ -208,17 +208,29 @@ class App:
                             headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
 
 
+class _ClassApp:
+    """self.app / cls.app: the class's running app, started on first use. A test class that overrides setUpClass
+    or setUp and forgets super() still gets its app, and it stops when the class is done."""
+
+    def __get__(self, obj, owner):
+        app = owner.__dict__.get("_forge_app")
+        if app is None:
+            app = App()
+            type.__setattr__(owner, "_forge_app", app)
+            owner.addClassCleanup(app.stop)
+            app.start()
+        return app
+
+
 class AppTest(unittest.TestCase):
     """One running app per test class. Never skip: if the app cannot start, every test fails."""
+    app = _ClassApp()
 
     @classmethod
     def setUpClass(cls):
-        cls.app = App()
-        cls.app.start()
+        cls.app  # start it now, so a broken app fails here with its own message
 
-    @classmethod
-    def tearDownClass(cls):
-        cls.app.stop()
+
 
 
 try:
@@ -248,7 +260,9 @@ def _cli_data_dir():
 
 
 # Tests often pass --data-dir self.data_dir. Every test case gets the same per-test dir run_cli uses.
-unittest.TestCase.data_dir = property(lambda self: _cli_data_dir())
+# A test may also set its own: self.data_dir = "/tmp/x" (then that one is used).
+unittest.TestCase.data_dir = property(lambda self: self.__dict__.get("_forge_data_dir") or _cli_data_dir(),
+                                      lambda self, v: self.__dict__.__setitem__("_forge_data_dir", v))
 
 
 def run_cli(args="", input_text=None, timeout=60):

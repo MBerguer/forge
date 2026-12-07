@@ -944,7 +944,12 @@ def test_rejected_options_found_and_checked():
          "1 call(s): Error: unknown flag: --verbose")
     assert lf.unknown_flags(t) == ["--data-dir", "--format", "--verbose"]
     ex = lf.flag_examples(t)
-    assert ex["--data-dir"] == "--data-dir /tmp/x item add --name A" and "--verbose" not in ex
+    assert ex["--data-dir"] == ["--data-dir /tmp/x item add --name A"] and "--verbose" not in ex
+    assert lf.call_shape("item add --name 'A' --data-dir /t") == "item add --name --data-dir"
+    tr = pathlib.Path(tempfile.mkdtemp()) / "t.jsonl"
+    tr.write_text('{"args": "item add --data-dir /a", "said": "error: unexpected argument \'--data-dir\' found"}\n'
+                  '{"args": "item add --data-dir /b", "said": "error: unexpected argument \'--data-dir\' found"}\n')
+    assert lf.flag_examples(t, tr)["--data-dir"] == ["--data-dir /tmp/x item add --name A", "item add --data-dir /a"]
     d = pathlib.Path(tempfile.mkdtemp())
     (d / "src").mkdir(); (d / "src/main.rs").write_text("#[derive(Parser)]\nstruct Cli {}\nfn main() {}\n")
     (d / ".forge").mkdir(); (d / ".forge/CONTRACT.md").write_text("app serve [--data-dir DIR]\n")
@@ -952,7 +957,7 @@ def test_rejected_options_found_and_checked():
     assert f["flags"] == ["--data-dir", "--format", "--verbose"] and "src/main.rs" in f["files"]
     assert "accept the option" in f["title"] and "CONTRACT says:\napp serve [--data-dir DIR]" in f["report"]
     task = lf.apply_faults({"id": "I1-T1"}, f)
-    assert task["must_flags"] and task["flag_examples"]["--format"] == "item list --format json"
+    assert task["must_flags"] and task["flag_examples"]["--format"] == ["item list --format json"]
     assert "accepts the options" in lf.proof_text(task)
     assert lf.quiet("warning: x\n  --> a.rs:1\nerror: unexpected argument '--a' found") == "error: unexpected argument '--a' found"
     import forge_quality as fq
@@ -977,7 +982,7 @@ def test_entry_point_fault_goes_first():
         state = {"tasks": [{"id": "T1", "status": "done"}, {"id": "T2", "status": "in_progress"}, {"id": "T3", "status": "pending"}]}
         fix = lf.ensure_entry_point(d, {"id": "rust", "gate": []}, state)
         assert fix and [t["id"] for t in state["tasks"]] == ["T1", fix["id"], "T2", "T3"]
-        assert fix["must_flags"] == ["--data-dir"] and fix["flag_examples"]["--data-dir"] == "--data-dir /t a list"
+        assert fix["must_flags"] == ["--data-dir"] and fix["flag_examples"]["--data-dir"] == ["--data-dir /t a list"]
         assert lf.ensure_entry_point(d, {"id": "rust", "gate": []}, state) is None   # one fix at a time
         lf.fq.run_acceptance = lambda r: {"passed": 5, "total": 5, "out": "OK"}
         assert lf.ensure_entry_point(d, {"id": "rust", "gate": []}, {"tasks": [{"id": "T1", "status": "pending"}]}) is None
@@ -985,6 +990,25 @@ def test_entry_point_fault_goes_first():
         lf.fq.acceptance_files, lf.fq.run_acceptance = saved
     return True
 results.append(("an entry-point fault the tests show goes before the stuck task", test_entry_point_fault_goes_first()))
+
+
+def test_harness_tolerates_own_setup():
+    import tempfile, json as j
+    import forge_quality as fq
+    d = pathlib.Path(tempfile.mkdtemp()); (d / ".forge").mkdir(); (d / "acceptance").mkdir()
+    (d / "server.py").write_text("import os,http.server\nclass H(http.server.BaseHTTPRequestHandler):\n  def do_GET(s):\n"
+                                 "    s.send_response(200);s.end_headers();s.wfile.write(b'ok')\n"
+                                 "http.server.HTTPServer(('127.0.0.1',int(os.environ['PORT'])),H).serve_forever()\n")
+    (d / ".forge/gate.json").write_text(j.dumps({"run_cmd": "python3 server.py", "cli_cmd": "true"}))
+    (d / "acceptance/test_a.py").write_text(
+        "from _forge_harness import AppTest\n"
+        "class A(AppTest):\n    @classmethod\n    def setUpClass(cls):\n        cls.x = 1\n"
+        "    def setUp(self):\n        self.data_dir = '/tmp/mine'\n"
+        "    def test_get(self):\n        self.assertEqual(self.data_dir, '/tmp/mine')\n        self.assertEqual(self.app.get('/')[0], 200)\n")
+    r = fq.run_acceptance(d)
+    assert (r["passed"], r["total"]) == (1, 1), r["out"][-500:]
+    return True
+results.append(("the harness starts the app and takes data_dir even when a test overrides setup", test_harness_tolerates_own_setup()))
 
 
 for name, ok in results:
