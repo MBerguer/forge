@@ -2,6 +2,14 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.36] - 2026-12-08
+
+### Fixed
+- A sleeping machine spent the time budget. The Mac slept 2.8 h and the supervisor counted it as work time, so the run almost ran out of budget.
+  - Budgets, task caps and attempt timers use an awake clock: wall time minus sleep. `time.monotonic()` stops while the Mac sleeps.
+  - The supervisor logs `machine_slept` on wake and moves `deadline_ts` by the slept time, so status and resume show the real time left.
+  - The stall timer starts again at wake, so a quiet log during sleep does not kill the run.
+
 ## [0.5.35] - 2026-12-07
 
 ### Fixed

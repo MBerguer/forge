@@ -1069,6 +1069,25 @@ def test_harness_api_variants_and_failure_groups():
 results.append(("the harness takes data_dir and run_cmd, sniffs JSON, hides cargo noise, groups failures", test_harness_api_variants_and_failure_groups()))
 
 
+def test_sleep_does_not_spend_budget():
+    import time as tm, tempfile, os
+    import forge_auto as fa
+    real_time = tm.time
+    try:
+        base = lf.awake()
+        tm.time = lambda: real_time() + 3600  # the wall clock jumps an hour while the awake clock does not move
+        assert lf.slept_s() >= 3599 and abs(lf.awake() - base) < 5
+        d = pathlib.Path(tempfile.mkdtemp()); (d / ".forge").mkdir()
+        log = d / "run.log"; log.write_text("x")
+        os.utime(log, (real_time(), real_time()))
+        assert fa.stalled(d, log, 30)  # an hour of quiet log looks stuck by the wall clock
+        assert not fa.stalled(d, log, 30, since=tm.time())  # but the run just woke up
+    finally:
+        tm.time = real_time
+    return True
+results.append(("sleep: the budget and the stall timer count only awake time", test_sleep_does_not_spend_budget()))
+
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

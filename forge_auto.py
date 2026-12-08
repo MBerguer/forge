@@ -546,9 +546,10 @@ def decide(code: int, c: dict) -> tuple[str, str]:
     return ("restart", f"crash or stall (exit {code})") if c["restarts"] < MAX_CRASH_RESTARTS else ("finish", "too many crashes")
 
 
-def stalled(project: pathlib.Path, log: pathlib.Path, minutes: float) -> bool:
-    """No new log line and no new event for `minutes`: the run is stuck."""
-    newest = max((p.stat().st_mtime for p in (log, project / ".forge" / "events.jsonl") if p.exists()), default=time.time())
+def stalled(project: pathlib.Path, log: pathlib.Path, minutes: float, since: float = 0.0) -> bool:
+    """No new log line and no new event for `minutes` (counted from `since` at the latest, the last wake): the run is stuck."""
+    newest = max([p.stat().st_mtime for p in (log, project / ".forge" / "events.jsonl") if p.exists()] + [since or 0.0],
+                 default=time.time())
     return time.time() - newest > minutes * 60
 
 
@@ -604,9 +605,11 @@ def cmd_supervise(args) -> int:
     project = pathlib.Path(args.dir).resolve()
     sup_path = project / ".forge" / "supervisor.json"
     sup = read_json(sup_path, {})
-    t0 = time.time()
+    awake = lf.awake  # the machine may sleep: only awake time counts against the budget
+    wall = lambda t: t + (time.time() - awake())  # an awake-clock deadline as a wall-clock timestamp, for status and resume
+    t0 = awake()
     deadline = t0 + args.hours * 3600
-    sup.update({"pid": os.getpid(), "state": "running", "phase": "starting", "started": now_iso(), "deadline_ts": deadline,
+    sup.update({"pid": os.getpid(), "state": "running", "phase": "starting", "started": now_iso(), "deadline_ts": wall(deadline),
                 "restarts": sup.get("restarts", 0), "unblocks": 0, "replans": 0, "accept_retries": 0, "history": sup.get("history", [])[-30:]})
     write_json(sup_path, sup)
 
@@ -626,7 +629,7 @@ def cmd_supervise(args) -> int:
     api = lf.DEFAULT_API
     # 1. Plan when there is no plan yet.
     tries = 0
-    while not read_json(project / ".forge" / "tasks.json", {}).get("tasks") and time.time() < deadline:
+    while not read_json(project / ".forge" / "tasks.json", {}).get("tasks") and awake() < deadline:
         tries += 1
         if tries > 3:
             note("plan failed 3 times, giving up")
@@ -661,20 +664,20 @@ def cmd_supervise(args) -> int:
             note(f"budget used, no extension: {'turned off' if args.no_extend else why}")
             return False
         sup["extensions"] = sup.get("extensions", 0) + 1
-        deadline = time.time() + hours * 3600
+        deadline = awake() + hours * 3600
         win_done, win_acc = done_count(project), best_acceptance(project)
         lf.log_event(project, "budget_extended", {"hours": hours, "why": why, "n": sup["extensions"]})
         note(f"budget used, extended by {hours} h ({sup['extensions']}/{MAX_EXTENSIONS}): {why}")
-        save(deadline_ts=deadline)
+        save(deadline_ts=wall(deadline))
         return True
 
-    while time.time() < deadline or extend():
+    while awake() < deadline or extend():
         if not ensure_llm(api):
             save(phase="waiting_llm")
             time.sleep(60)
             continue
         n += 1
-        hours_left = max(0.05, (deadline - time.time()) / 3600)
+        hours_left = max(0.05, (deadline - awake()) / 3600)
         cmd = [sys.executable, str(LF_PATH), "run", "--dir", str(project), "--hours", f"{hours_left:.2f}"]
         if args.continuous:
             cmd.append("--continuous")
@@ -689,12 +692,18 @@ def cmd_supervise(args) -> int:
                                      start_new_session=True, env={**os.environ, "PYTHONUNBUFFERED": "1"})
         save(phase="running", child_pid=child.pid, run_log=log.name)
         unblock_next = replan_next = False
+        slept, woke = lf.slept_s(), 0.0
         while child.poll() is None:
             time.sleep(20)
-            if stalled(project, log, args.stall_minutes):
+            if lf.slept_s() - slept > 60:  # the machine slept: the budget did not run, and a quiet log is no stall
+                lf.log_event(project, "machine_slept", {"minutes": round((lf.slept_s() - slept) / 60, 1)})
+                note(f"the machine slept {round((lf.slept_s() - slept) / 60)} min, the budget moves by the same time")
+                slept, woke = lf.slept_s(), time.time()
+                save(deadline_ts=wall(deadline))
+            if stalled(project, log, args.stall_minutes, since=woke):
                 note(f"run {n} stalled for {args.stall_minutes:.0f} min, restarting it")
                 kill_group(child.pid, signal.SIGKILL)
-            elif time.time() > deadline + 300:
+            elif awake() > deadline + 300:
                 kill_group(child.pid)
         code = child.wait()
         if code == lf.EXIT_BLOCKED:
@@ -707,7 +716,7 @@ def cmd_supervise(args) -> int:
         if code == lf.EXIT_BLOCKED and done_count(project) > done_before and sup["unblocks"]:
             note(f"run {n} finished {done_count(project) - done_before} task(s) before it blocked, so the retry count starts again")
             sup["unblocks"] = 0
-        sup["hours_left"] = round(max(0.0, (deadline - time.time()) / 3600), 2)
+        sup["hours_left"] = round(max(0.0, (deadline - awake()) / 3600), 2)
         if code == lf.EXIT_ACCEPT_FAIL and best_acceptance(project) > acc_before and sup.get("accept_retries"):
             note(f"run {n} raised the acceptance score to {best_acceptance(project)}, so the fix retry count starts again")
             sup["accept_retries"] = 0

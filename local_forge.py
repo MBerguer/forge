@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.35"
+__version__ = "0.5.36"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -3035,6 +3035,20 @@ def acquire_lock(root: pathlib.Path):
 TASK_CAP_MIN_H, TASK_CAP_MAX_H = 0.75, 1.5
 
 
+_WALL0 = time.time() - time.monotonic()
+
+
+def awake() -> float:
+    """Wall-clock time minus the time the machine slept. time.monotonic() stops while the Mac sleeps, so budgets,
+    task caps and stall timers built on this clock only count the hours the machine was really working."""
+    return time.monotonic() + _WALL0
+
+
+def slept_s() -> float:
+    """Seconds this process spent with the machine asleep."""
+    return max(0.0, time.time() - awake())
+
+
 def task_cap_s(run_hours: float) -> float:
     """Most time one task may take before it is split: 15% of the run, between 45 and 90 minutes."""
     return 3600 * min(TASK_CAP_MAX_H, max(TASK_CAP_MIN_H, 0.15 * run_hours))
@@ -3099,11 +3113,11 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
         audit_routes(root, state)
         save_tasks(root, state)
 
-        deadline = time.time() + max_hours * 3600.0
+        deadline = awake() + max_hours * 3600.0
         t_start = time.time()
         exit_code = EXIT_BUDGET  # stays when the loop ends because the time budget ran out
 
-        while time.time() < deadline:
+        while awake() < deadline:
             state = load_tasks(root)
             tasks = state["tasks"]
             task = next_ready_task(tasks)
@@ -3133,7 +3147,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 print(f"[forge] Acceptance ({stack['id']}, round {fix_round}): {'PASS' if acc_ok else 'FAIL'}", flush=True)
                 if acc_ok:
                     # Accepted. In continuous mode the audit plans the next milestone on top of a green project.
-                    if continuous and time.time() + 600 < deadline and state.get("milestone", 1) < max_milestones:
+                    if continuous and awake() + 600 < deadline and state.get("milestone", 1) < max_milestones:
                         next_m = state.get("milestone", 1) + 1
                         try:
                             more = expand_next_milestone(root, arch_url, architect_model, next_m, stack)
@@ -3150,7 +3164,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                     exit_code = EXIT_DONE
                     break
                 print(acc_out, flush=True)
-                if fix_round >= max_fix_rounds or time.time() + 300 > deadline:
+                if fix_round >= max_fix_rounds or awake() + 300 > deadline:
                     print("[forge] Acceptance failed and no fix rounds are left.", flush=True)
                     exit_code = EXIT_ACCEPT_FAIL
                     break
@@ -3215,13 +3229,13 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 log_event(root, "tree_cleaned", {"id": task["id"]})
             lessons = fq.lessons_block(stack["id"])
             cap_s = task_cap_s(max_hours)
-            while task["attempts"] < task.get("max_attempts", 3) and time.time() < deadline and task.get("spent_s", 0) < cap_s:
+            while task["attempts"] < task.get("max_attempts", 3) and awake() < deadline and task.get("spent_s", 0) < cap_s:
                 task["attempts"] += 1
                 save_tasks(root, state)
-                t_try = time.time()
+                t_try = awake()
                 passed, last_err = execute_worker_node(root, api_url, worker_model, task, prior_error=last_err,
                                                        dep_context=dependency_context(root, tasks, task), lessons=lessons)
-                task["spent_s"] = round(task.get("spent_s", 0) + time.time() - t_try)
+                task["spent_s"] = round(task.get("spent_s", 0) + awake() - t_try)
                 if passed and task.get("must_mkdir") is not None:
                     miss = check_mkdir(root, task["must_mkdir"])
                     if miss:
