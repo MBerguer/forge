@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.38"
+__version__ = "0.5.39"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -543,7 +543,9 @@ def ensure_entry_point(root: pathlib.Path, stack: dict, state: dict) -> dict | N
     tasks = state.get("tasks") or []
     if not tasks or not fq.acceptance_files(root):
         return None
-    if any(t["status"] in ("pending", "in_progress") and any(t.get(k) for k in ENTRY_KEYS) for t in tasks):
+    # a pending entry task covers its own faults; a new kind of fault still gets its own task
+    covered = {k for t in tasks if t["status"] in ("pending", "in_progress") for k in ENTRY_KEYS if t.get(k)}
+    if covered >= set(ENTRY_KEYS):
         return None
     ar = fq.run_acceptance(root)
     fixed = fq.quote_split_values(root, forge_dir(root) / "cli_trace.jsonl")
@@ -554,7 +556,7 @@ def ensure_entry_point(root: pathlib.Path, stack: dict, state: dict) -> dict | N
         # commit now: a failed task rolls the tree back to HEAD, and an uncommitted fix would be lost
         git_commit_all(root, f"forge(qa): quote {len(fixed)} multi-word option values in acceptance tests")
         ar = fq.run_acceptance(root)
-    faults = product_faults(root, ar.get("out", ""))
+    faults = product_faults(root, ar.get("out", ""), skip=covered)
     if not faults["title"]:
         return None
     n = sum(1 for t in tasks if t.get("entry_fix")) + 1
@@ -2955,7 +2957,7 @@ def stub_fault(root: pathlib.Path, evidence: str) -> tuple[str, list[str]]:
     return report, sorted({h.split(":", 1)[0] for h in hits})
 
 
-def product_faults(root: pathlib.Path, evidence: str) -> dict:
+def product_faults(root: pathlib.Path, evidence: str, skip=()) -> dict:
     """Measured faults of the entry point, found in what the real program printed: commands it does not know
     although the code defines them, and a server that does not listen on $PORT."""
     wiring, unwired, files = wiring_report(root, evidence)
@@ -2994,8 +2996,16 @@ def product_faults(root: pathlib.Path, evidence: str) -> dict:
     if flags:
         flag_report, ffiles = flags_report(root, flags)
         files = sorted(set(files) | set(ffiles))
-    split, sfiles = crate_split(root)
-    stubs, stfiles = stub_fault(root, evidence)
+    split, sfiles = crate_split(root) if "must_lib" not in skip else ("", [])
+    stubs, stfiles = stub_fault(root, evidence) if "must_nostub" not in skip else ("", [])
+    if "must_wire" in skip:
+        wiring, unwired = "", []
+    if "must_serve" in skip:
+        serving, serve_report = None, ""
+    if "must_flags" in skip:
+        flags, flag_report = [], ""
+    if "must_mkdir" in skip:
+        dd, dd_report = None, ""
     files = sorted(set(files) | set(sfiles) | set(stfiles))
     fixes = ([f"wire {', '.join(unwired)} into the dispatcher that main calls"] if unwired else []) + \
             (["make main.rs use the library crate"] if split else []) + \

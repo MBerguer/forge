@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.39] - 2026-12-08
+
+### Fixed
+- A new entry-point fault waited behind an old one. `ensure_entry_point` did nothing while any entry task was pending, so the split-crate fault from 0.5.38 never got a task. It now skips only the fault kinds a pending task already covers, and adds a task for the new ones.
+
 ## [0.5.38] - 2026-12-08
 
 ### Added

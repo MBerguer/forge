@@ -1135,6 +1135,8 @@ def test_split_crate_and_stub_handlers():
     task = lf.apply_faults({"id": "E1"}, f)
     assert task["must_lib"] and task["must_nostub"] and "src/server.rs" in task["files_owned"]
     assert "uses the library crate" in lf.proof_text(task) and "501" in lf.proof_text(task)
+    assert lf.product_faults(d, "5 test(s): AssertionError: 501 != 201\n", skip={"must_nostub"})["title"] == \
+        "Fix the entry point: make main.rs use the library crate"  # a pending task already covers the stubs
     (d / "src/main.rs").write_text("use dealer_line::{db, server};\nfn main() {}\n")
     assert lf.crate_split(d) == ("", [])
     return True
