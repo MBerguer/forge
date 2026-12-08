@@ -1119,6 +1119,28 @@ def test_green_build_closes_stale_fix():
 results.append(("a build-fix task still open when the build is green gets closed", test_green_build_closes_stale_fix()))
 
 
+def test_split_crate_and_stub_handlers():
+    import tempfile
+    d = pathlib.Path(tempfile.mkdtemp()); (d / "src").mkdir(); (d / ".forge").mkdir()
+    (d / "Cargo.toml").write_text('[package]\nname = "dealer-line"\n')
+    (d / "src/main.rs").write_text("mod db;\nmod server;\nfn main() {}\n")
+    (d / "src/lib.rs").write_text("pub mod db;\npub mod server;\npub mod inbox;\n")
+    (d / "src/server.rs").write_text('async fn sms() -> StatusCode {\n    StatusCode::NOT_IMPLEMENTED\n}\n// NOT_IMPLEMENTED in a comment\n')
+    rep, files = lf.crate_split(d)
+    assert "mod db; mod server" in rep and "inbox" in rep and "use dealer_line::{db, server}" in rep and files == ["src/main.rs", "src/lib.rs"]
+    assert lf.stub_handlers(d) == ["src/server.rs:2: StatusCode::NOT_IMPLEMENTED"]
+    assert lf.stub_fault(d, "1 test(s): AssertionError: 501 != 201\n") == ("", [])  # one test is not a pattern
+    f = lf.product_faults(d, "5 test(s): AssertionError: 501 != 201\n")
+    assert "make main.rs use the library crate" in f["title"] and "replace the stub handlers" in f["title"]
+    task = lf.apply_faults({"id": "E1"}, f)
+    assert task["must_lib"] and task["must_nostub"] and "src/server.rs" in task["files_owned"]
+    assert "uses the library crate" in lf.proof_text(task) and "501" in lf.proof_text(task)
+    (d / "src/main.rs").write_text("use dealer_line::{db, server};\nfn main() {}\n")
+    assert lf.crate_split(d) == ("", [])
+    return True
+results.append(("a main.rs that builds its own copy of lib modules, and 501 stubs, are entry-point faults", test_split_crate_and_stub_handlers()))
+
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

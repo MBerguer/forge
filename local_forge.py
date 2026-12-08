@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.37"
+__version__ = "0.5.38"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -533,7 +533,7 @@ def ensure_green_build(root: pathlib.Path, stack: dict, state: dict) -> dict | N
     return fix
 
 
-ENTRY_KEYS = ("must_flags", "must_wire", "must_serve", "must_mkdir")
+ENTRY_KEYS = ("must_flags", "must_wire", "must_serve", "must_mkdir", "must_lib", "must_nostub")
 
 
 def ensure_entry_point(root: pathlib.Path, stack: dict, state: dict) -> dict | None:
@@ -1997,7 +1997,7 @@ def inherit_proof(parent: dict, children: list[dict]):
             c["evidence"] = parent["evidence"]
         if parent.get("must_wire") or parent.get("must_serve"):
             c["files_owned"] = sorted(set(c.get("files_owned") or []) | set(parent.get("files_owned") or []))
-    for k in ("must_wire", "must_serve", "must_route", "must_flags", "flag_examples", "must_mkdir", "raise_above"):
+    for k in ("must_wire", "must_serve", "must_route", "must_flags", "flag_examples", "must_mkdir", "must_lib", "raise_above"):
         if parent.get(k) is not None and parent.get(k) != []:
             children[-1][k] = parent[k]
 
@@ -2050,6 +2050,10 @@ def proof_text(task: dict) -> str:
         parts.append("the program accepts the options " + ", ".join(task["must_flags"]))
     if task.get("must_mkdir") is not None:
         parts.append("the program creates its data dir when it does not exist")
+    if task.get("must_lib"):
+        parts.append("src/main.rs uses the library crate and declares no module of its own that lib.rs declares")
+    if task.get("must_nostub"):
+        parts.append("no product code answers 501 Not Implemented")
     if task.get("must_serve"):
         parts.append("the server listens on $PORT")
     if task.get("raise_above") is not None:
@@ -2896,6 +2900,61 @@ def check_serves(root: pathlib.Path, timeout: int = 90) -> str | None:
     return msg
 
 
+RS_MOD = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;", re.M)
+NOT_IMPL_RX = re.compile(r"NOT_IMPLEMENTED|from_u16\(\s*501\s*\)|status(?:_code)?\s*[=(]\s*501\b|\b501\s*[,)]|HTTPStatus\.NOT_IMPLEMENTED"
+                         r"|raise NotImplementedError|todo!\(|unimplemented!\(")
+
+
+def crate_split(root: pathlib.Path) -> tuple[str, list[str]]:
+    """A Rust package with src/main.rs and src/lib.rs where main declares its own `mod x;` for modules lib.rs also
+    declares: the binary compiles a second copy of them, and every module only lib.rs declares never runs."""
+    main, lib = root / "src" / "main.rs", root / "src" / "lib.rs"
+    if not (main.is_file() and lib.is_file()):
+        return "", []
+    mt, lt = main.read_text(encoding="utf-8", errors="ignore"), lib.read_text(encoding="utf-8", errors="ignore")
+    own, shared = set(RS_MOD.findall(mt)), set(RS_MOD.findall(lt))
+    dup = sorted(own & shared)
+    if not dup:
+        return "", []
+    m = re.search(r'^\s*name\s*=\s*"([^"]+)"', (root / "Cargo.toml").read_text(encoding="utf-8", errors="ignore")
+                  if (root / "Cargo.toml").is_file() else "", re.M)
+    crate = (m.group(1) if m else "the_crate").replace("-", "_")
+    dead = sorted(shared - own)
+    report = (f"SPLIT CRATE: src/main.rs declares its own `mod {'; mod '.join(dup)};`, so the program builds a second copy "
+              f"of them and never uses src/lib.rs."
+              + (f" These modules exist only in lib.rs, so the running program never reaches them: {', '.join(dead)}." if dead else "")
+              + f"\nFix: delete those `mod` lines from src/main.rs and use the library: `use {crate}::{{{', '.join(dup)}}};`. "
+              "Then the handlers can call the code in every module.")
+    return report, ["src/main.rs", "src/lib.rs"]
+
+
+def stub_handlers(root: pathlib.Path) -> list[str]:
+    """file:line of product code that still answers 501 Not Implemented or raises a not-implemented error."""
+    hits = []
+    for f, rel in _source_files(root):
+        if re.search(r"(^|/)tests?(/|_)|_test\.|\.test\.|(^|/)test_|(^|/)acceptance/", str(rel)):
+            continue
+        for i, line in enumerate(f.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+            if NOT_IMPL_RX.search(line) and not line.strip().startswith(("//", "#")):
+                hits.append(f"{rel}:{i}: {line.strip()[:120]}")
+    return hits[:20]
+
+
+def stub_fault(root: pathlib.Path, evidence: str) -> tuple[str, list[str]]:
+    """Acceptance tests get 501 from handlers that are still stubs: report the stub lines."""
+    n = sum(int(m.group(1)) for m in re.finditer(r"^(\d+) test\(s\): AssertionError: 501 != ", evidence or "", re.M))
+    n = n or len(re.findall(r"^AssertionError: 501 != \d+", evidence or "", re.M))
+    if n < 2:
+        return "", []
+    hits = stub_handlers(root)
+    if not hits:
+        return "", []
+    report = (f"STUB HANDLERS: {n} acceptance test(s) get 501 Not Implemented. These lines still answer it:\n"
+              + "\n".join(hits) + "\nReplace each stub with the real work: call the module that does it, store the "
+              "data, and answer the status and body CONTRACT gives.")
+    return report, sorted({h.split(":", 1)[0] for h in hits})
+
+
 def product_faults(root: pathlib.Path, evidence: str) -> dict:
     """Measured faults of the entry point, found in what the real program printed: commands it does not know
     although the code defines them, and a server that does not listen on $PORT."""
@@ -2935,12 +2994,18 @@ def product_faults(root: pathlib.Path, evidence: str) -> dict:
     if flags:
         flag_report, ffiles = flags_report(root, flags)
         files = sorted(set(files) | set(ffiles))
+    split, sfiles = crate_split(root)
+    stubs, stfiles = stub_fault(root, evidence)
+    files = sorted(set(files) | set(sfiles) | set(stfiles))
     fixes = ([f"wire {', '.join(unwired)} into the dispatcher that main calls"] if unwired else []) + \
+            (["make main.rs use the library crate"] if split else []) + \
+            (["replace the stub handlers that answer 501"] if stubs else []) + \
             (["make the server listen on the port in $PORT"] if serving else []) + \
             ([f"accept the option {', '.join(flags)} in the CLI parser"] if flags else []) + \
             (["create the data dir before opening the database"] if dd else [])
-    report = "\n\n".join(x for x in (wiring, serve_report, flag_report, dd_report) if x)
+    report = "\n\n".join(x for x in (wiring, split, stubs, serve_report, flag_report, dd_report) if x)
     return {"report": report, "unwired": unwired, "serving": serving, "flags": flags, "mkdir": dd[1] if dd else None,
+            "split": bool(split), "stubs": bool(stubs),
             "flag_examples": flag_examples(evidence, forge_dir(root) / "cli_trace.jsonl") if flags else {}, "files": files,
             "title": ("Fix the entry point: " + " and ".join(fixes)) if fixes else ""}
 
@@ -2953,6 +3018,10 @@ def apply_faults(task: dict, faults: dict) -> dict:
         task["must_serve"] = True
     if faults.get("mkdir") is not None:
         task["must_mkdir"] = faults["mkdir"]
+    if faults.get("split"):
+        task["must_lib"] = True
+    if faults.get("stubs"):
+        task["must_nostub"] = True
     if faults.get("flags"):
         task["must_flags"] = faults["flags"]
         task["flag_examples"] = faults.get("flag_examples") or {}
@@ -3261,6 +3330,17 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                         task["files_owned"] = sorted(set(task.get("files_owned") or []) | set(store_files(root)))
                         passed, last_err = False, miss
                         print(f"[forge] {task['id']} passed its verify but the program still needs its data dir to exist.", flush=True)
+                if passed and task.get("must_lib"):
+                    rep, _ = crate_split(root)
+                    if rep:
+                        passed, last_err = False, rep
+                        print(f"[forge] {task['id']} passed its verify but main.rs still builds its own copy of the modules.", flush=True)
+                if passed and task.get("must_nostub"):
+                    left = stub_handlers(root)
+                    if left:
+                        task["files_owned"] = sorted(set(task.get("files_owned") or []) | {h.split(":", 1)[0] for h in left})
+                        passed, last_err = False, "STUB HANDLERS LEFT: these lines still answer 501 Not Implemented:\n" + "\n".join(left)
+                        print(f"[forge] {task['id']} passed its verify but {len(left)} stub handler(s) still answer 501.", flush=True)
                 if passed and task.get("must_flags"):
                     miss = check_flags(root, task["must_flags"], task.get("flag_examples"))
                     if miss:

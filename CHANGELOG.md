@@ -2,6 +2,13 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.38] - 2026-12-08
+
+### Added
+- Two new entry-point faults. Tasks were finishing, but their code never reached the running program, so acceptance did not move.
+  - **Split crate (Rust).** `src/main.rs` declared its own `mod server; mod db;` while `src/lib.rs` declared every module. The binary built a second copy of those two modules, and the modules only in `lib.rs` (inbox, conversation, intent, outbox) never ran. forge reports the duplicated and unreachable modules and the `use crate::{...}` line to write. The task passes only when `main.rs` uses the library (`must_lib`).
+  - **Stub handlers.** When two or more acceptance tests get `501`, forge lists the product lines that still answer 501 Not Implemented (or `todo!()`, `NotImplementedError`). The task passes only when none is left (`must_nostub`).
+
 ## [0.5.37] - 2026-12-08
 
 ### Fixed
