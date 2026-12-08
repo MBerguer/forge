@@ -119,7 +119,12 @@ def main():
             if (tid, config) in seen:
                 continue
             print(f"[ab] {dt.datetime.now():%H:%M} {tid} / {config}", flush=True)
-            r = replay(project, tasks[tid], start_commit(project, tid), config, a.attempts, a.model, a.api, work)
+            try:
+                r = replay(project, tasks[tid], start_commit(project, tid), config, a.attempts, a.model, a.api, work)
+            except Exception as ex:  # one broken pair must not end the bench; the error is a finding too
+                import traceback
+                r = {"task": tid, "config": config, "error": traceback.format_exc()[-600:]}
+                sh(f"git worktree prune", project)
             print(f"[ab] -> {r}", flush=True)
             rows.append(r)
             with out.open("a") as fh:
