@@ -634,7 +634,7 @@ V = pathlib.Path(tempfile.mkdtemp()); (V / "acceptance").mkdir()
 _orig_run_acc = fq.run_acceptance
 fq.run_acceptance = lambda root, timeout=0: {"ok": False, "passed": 1, "total": 2, "out": "FAIL: test_two (test_a.A.test_two)\n", "restored": []}
 check("passing ids parsed", lf.passing_tests(V, fq.run_acceptance(V)) == {"test_a::test_one"})
-_, err = lf.acceptance_verdict(V, {"id": "X"}, {"acc_pass": ["test_a::test_two"], "acc_hist": [1]})
+_, err = lf.acceptance_verdict(V, {"id": "X"}, {"acc_pass": ["test_a::test_two"], "acc_hist": [1], "acc_fp": lf.acc_fingerprint(V)})
 check("verdict: a test that passed before and fails now is a regression", err.startswith("ACCEPTANCE REGRESSION") and "test_a::test_two" in err)
 _, err = lf.acceptance_verdict(V, {"id": "X", "raise_above": 1}, {"acc_pass": ["test_a::test_one"], "acc_hist": [1]})
 check("verdict: closing a fix round needs a higher score", err.startswith("ACCEPTANCE DID NOT MOVE"))
@@ -1086,6 +1086,37 @@ def test_sleep_does_not_spend_budget():
         tm.time = real_time
     return True
 results.append(("sleep: the budget and the stall timer count only awake time", test_sleep_does_not_spend_budget()))
+
+
+def test_acceptance_reference_follows_harness():
+    import tempfile
+    import forge_quality as fq
+    d = pathlib.Path(tempfile.mkdtemp()); (d / ".forge").mkdir(); (d / "acceptance").mkdir()
+    (d / "acceptance/test_a.py").write_text("import unittest\nclass A(unittest.TestCase):\n    def test_x(self):\n        self.fail('no')\n")
+    fq.save_baseline(d)
+    state = {"acc_hist": [4], "acc_pass": [], "acc_fp": "measured-with-an-older-harness"}
+    ar, err = lf.acceptance_verdict(d, {"id": "T9"}, state)
+    assert err == "" and ar["passed"] == 0, err[:300]  # a score from another harness is no reference
+    state["acc_fp"], state["acc_pass"] = lf.acc_fingerprint(d), ["test_a::test_x"]
+    ar, err = lf.acceptance_verdict(d, {"id": "T9"}, state)
+    assert "ACCEPTANCE REGRESSION" in err  # same harness and tests: 4 -> 0 is a real drop
+    return True
+results.append(("a score measured with another harness or other tests is no regression reference", test_acceptance_reference_follows_harness()))
+
+
+def test_green_build_closes_stale_fix():
+    import tempfile
+    d = pathlib.Path(tempfile.mkdtemp()); (d / ".forge").mkdir()
+    state = {"tasks": [{"id": "B2", "status": "blocked", "build_fix": True}, {"id": "T6", "status": "pending"}]}
+    real = lf.run_gate
+    lf.run_gate = lambda root, stack: (True, "")
+    try:
+        assert lf.ensure_green_build(d, {"id": "x"}, state) is None
+    finally:
+        lf.run_gate = real
+    assert state["tasks"][0]["status"] == "done"
+    return True
+results.append(("a build-fix task still open when the build is green gets closed", test_green_build_closes_stale_fix()))
 
 
 for name, ok in results:

@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.36"
+__version__ = "0.5.37"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -505,10 +505,17 @@ def ensure_green_build(root: pathlib.Path, stack: dict, state: dict) -> dict | N
     """The last commit must build and pass its own tests. When it does not, the first task is to fix the build,
     with the compiler output as evidence: every other task would fail on the same error."""
     tasks = state.get("tasks") or []
-    if not tasks or any(t.get("build_fix") and t["status"] in ("pending", "in_progress") for t in tasks):
+    if not tasks:
         return None
+    open_fix = [t for t in tasks if t.get("build_fix") and t["status"] in ("pending", "in_progress", "blocked")]
     ok, out = run_gate(root, stack)
-    if ok or not build_cmd(root, stack):
+    if ok and open_fix:  # the build is green again: a fix task still open would only block the run
+        for t in open_fix:
+            t["status"] = "done"
+            log_event(root, "build_fix_obsolete", {"id": t["id"]})
+        save_tasks(root, state)
+        print(f"[forge] the build is green; closed {', '.join(t['id'] for t in open_fix)}", flush=True)
+    if ok or not build_cmd(root, stack) or any(t["status"] in ("pending", "in_progress") for t in open_fix):
         return None
     named = [m.group(1) for m in ERROR_PATH.finditer(out)] + re.findall(r'File "(?:\./)?([^"]+)", line \d+', out)
     files = sorted({f.lstrip("./") for f in named if (root / f.lstrip("./")).is_file()})[:8]
@@ -1846,6 +1853,14 @@ def write_area_tests(api_url: str, model: str, ctx: str, area: dict, gate: dict,
     return None
 
 
+def acc_fingerprint(root: pathlib.Path) -> str:
+    """The harness and the test files: a score measured with other ones does not compare with a new score."""
+    h = hashlib.sha1(fq.HARNESS.encode())
+    for f in fq.acceptance_files(root):
+        h.update(f.name.encode() + f.read_bytes())
+    return h.hexdigest()[:12]
+
+
 def ar_last_passed(state: dict) -> int:
     hist = state.get("acc_hist") or []
     return hist[-1] if hist else 0
@@ -1874,7 +1889,11 @@ def acceptance_verdict(root: pathlib.Path, task: dict, state: dict) -> tuple[dic
     before = set(state.get("acc_pass") or [])
     now = passing_tests(root, ar)
     lost = sorted(before - now) if now is not None else []
-    if lost or (now is None and ar["passed"] < ar_last_passed(state)):
+    if state.get("acc_fp") != acc_fingerprint(root):
+        # the harness or the tests changed since the last score: the old score is no reference, this one becomes it
+        log_event(root, "acceptance_rebased", {"id": task["id"], "before": ar_last_passed(state), "now": ar["passed"]})
+        lost, now = [], now if now is not None else set()
+    elif lost or (now is None and ar["passed"] < ar_last_passed(state)):
         ar2 = fq.run_acceptance(root)  # one rerun, so a flaky test does not fail a good task
         now2 = passing_tests(root, ar2)
         lost2 = sorted(before - now2) if now2 is not None else []
@@ -3386,6 +3405,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                     now_pass = passing_tests(root, ar)
                     if now_pass is not None:
                         state["acc_pass"] = sorted(now_pass)
+                    state["acc_fp"] = acc_fingerprint(root)
                     log_event(root, "acceptance_progress", {"id": task["id"], "passed": ar["passed"], "total": ar["total"]})
                     print(f"[forge] acceptance tests after {task['id']}: {ar['passed']}/{ar['total']}", flush=True)
                     hist = state.setdefault("acc_hist", [])

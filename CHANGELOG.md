@@ -2,6 +2,13 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.37] - 2026-12-08
+
+### Fixed
+- After a harness change every task was rejected as an "acceptance regression" with an empty list of lost tests. The old score (4) came from the old harness, and the new harness measured 3 on the same code. The run then finished no task, and the supervisor would not extend.
+  - forge stores a fingerprint of the harness and the test files with each score. When the fingerprint changes, the new score becomes the reference, and the change is logged as `acceptance_rebased`.
+- A build-fix task stayed blocked after the build was green again, and it held the run. At run start, forge closes any open build-fix task when the gate passes (`build_fix_obsolete`).
+
 ## [0.5.36] - 2026-12-08
 
 ### Fixed
