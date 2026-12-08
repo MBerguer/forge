@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.39"
+__version__ = "0.5.40"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -1999,7 +1999,7 @@ def inherit_proof(parent: dict, children: list[dict]):
             c["evidence"] = parent["evidence"]
         if parent.get("must_wire") or parent.get("must_serve"):
             c["files_owned"] = sorted(set(c.get("files_owned") or []) | set(parent.get("files_owned") or []))
-    for k in ("must_wire", "must_serve", "must_route", "must_flags", "flag_examples", "must_mkdir", "must_lib", "raise_above"):
+    for k in ("must_wire", "must_serve", "must_route", "must_flags", "flag_examples", "must_mkdir", "must_lib", "must_nostub", "raise_above"):
         if parent.get(k) is not None and parent.get(k) != []:
             children[-1][k] = parent[k]
 

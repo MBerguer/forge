@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.40] - 2026-12-08
+
+### Fixed
+- A split dropped the "no 501 stubs left" check. E4 split into "use the library crate" and "replace the stub handlers", and the second child lost `must_nostub`, so it could pass with the stubs still there. The last child of a split now keeps `must_nostub` with the other real-program checks.
+
 ## [0.5.39] - 2026-12-08
 
 ### Fixed
