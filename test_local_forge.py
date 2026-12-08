@@ -1143,6 +1143,23 @@ def test_split_crate_and_stub_handlers():
 results.append(("a main.rs that builds its own copy of lib modules, and 501 stubs, are entry-point faults", test_split_crate_and_stub_handlers()))
 
 
+
+def test_no_shadowed_globals():
+    import ast
+    seen, dup = {}, []
+    for node in ast.parse(pathlib.Path(lf.__file__).read_text()).body:
+        names = [t.id for t in getattr(node, "targets", []) if isinstance(t, ast.Name)]
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            names = [node.name]
+        for n in names:
+            if n in seen and n not in ("__version__",):
+                dup.append(f"{n} at {seen[n]} and {node.lineno}")
+            seen[n] = node.lineno
+    vs = 'error[E0277]: the trait bound `Foo: Serialize` is not satisfied\n`Foo` is not a `Serialize`'
+    lf.investigate(pathlib.Path(tempfile.mkdtemp()), vs, limit=500)
+    return not dup or print(dup)
+results.append(("no module-level name is defined twice, and trait errors investigate without crashing", test_no_shadowed_globals()))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

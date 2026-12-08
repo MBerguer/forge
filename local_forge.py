@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.40"
+__version__ = "0.5.41"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -94,6 +94,35 @@ WORKER_TOOLS = [
         },
     },
 ]
+
+
+EDIT_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "edit_file",
+        "description": "Change part of an existing file: replace the exact text `old` with `new`. `old` must appear "
+                       "exactly once in the file; include a few lines around the change to make it unique. "
+                       "Use this for every change to a file that exists. Use write_file only for new files.",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}},
+            "required": ["path", "old", "new"],
+        },
+    },
+}
+
+
+def knob(name: str, default: str = "1") -> bool:
+    """Worker tuning switches, measured with forge_ab.py. FORGE_<NAME>=0 turns one off."""
+    return os.environ.get(f"FORGE_{name}", default) not in ("0", "", "false", "no")
+
+
+def worker_tools() -> list:
+    return WORKER_TOOLS + ([EDIT_TOOL] if knob("EDIT", "0") else [])
+
+
+# Token and time totals of every LLM call in this process: forge_ab.py and the run summary read them.
+LLM_STATS = {"calls": 0, "seconds": 0.0, "prompt": 0, "out": 0, "reasoning": 0}
 
 
 # =========================
@@ -775,24 +804,49 @@ def fake_store_warning(rel: str, text: str) -> str:
             "Open the real database file (DATA_DIR / DB_PATH) through the project's db module.")
 
 
+def owner_check(root: pathlib.Path, p: pathlib.Path, rel: str, allowed: set[str] | None) -> str:
+    """The error for a write outside the task's files, or "" when the write may go ahead."""
+    if rel.startswith("acceptance/"):
+        return "ERROR: acceptance/ belongs to the QA role. Fix the product so the tests pass."
+    if allowed and rel not in allowed:
+        # Ownership keeps workers from editing other tasks' code or tests to make their own check pass.
+        # A product file the worker asks for twice is real need: the gate still guards what it already does.
+        if p.exists() and not TEST_PATH.search(rel) and rel in WANTED.setdefault(id(allowed), set()):
+            allowed.add(rel)
+        else:
+            WANTED.setdefault(id(allowed), set()).add(rel)
+            return (f"ERROR: {rel} is outside this task's files_owned ({', '.join(sorted(allowed))}). "
+                    "Do not fake what that file should give you (no in-memory database, no copied code). "
+                    "Read it and use what it exports. If the fix really belongs in that file, "
+                    "write it again with the same path and forge will give it to you.")
+    return ""
+
+
 def exec_tool(root: pathlib.Path, name: str, args: dict, allowed: set[str] | None = None) -> str:
     try:
+        if name == "edit_file":
+            p = safe_path(root, args["path"])
+            rel = str(p.relative_to(root.resolve()))
+            if not p.exists():
+                return f"ERROR: {rel} does not exist. Use write_file to create it."
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            old, new = args.get("old", ""), args.get("new", "")
+            n = text.count(old) if old else 0
+            if n != 1:
+                return (f"ERROR: `old` appears {n} times in {rel}; it must appear exactly once. "
+                        + ("Read the file and copy the text exactly, with its indentation." if n == 0 else "Add lines around it."))
+            refused = owner_check(root, p, rel, allowed)
+            if refused:
+                return refused
+            content = text.replace(old, new, 1)
+            p.write_text(content, encoding="utf-8")
+            return f"Wrote {args['path']} (edited {len(old)} -> {len(new)} chars)" + fake_store_warning(rel, content)
         if name == "write_file":
             p = safe_path(root, args["path"])
             rel = str(p.relative_to(root.resolve()))
-            if rel.startswith("acceptance/"):
-                return "ERROR: acceptance/ belongs to the QA role. Fix the product so the tests pass."
-            if allowed and rel not in allowed:
-                # Ownership keeps workers from editing other tasks' code or tests to make their own check pass.
-                # A product file the worker asks for twice is real need: the gate still guards what it already does.
-                if p.exists() and not TEST_PATH.search(rel) and rel in WANTED.setdefault(id(allowed), set()):
-                    allowed.add(rel)
-                else:
-                    WANTED.setdefault(id(allowed), set()).add(rel)
-                    return (f"ERROR: {rel} is outside this task's files_owned ({', '.join(sorted(allowed))}). "
-                            "Do not fake what that file should give you (no in-memory database, no copied code). "
-                            "Read it and use what it exports. If the fix really belongs in that file, "
-                            "write it again with the same path and forge will give it to you.")
+            refused = owner_check(root, p, rel, allowed)
+            if refused:
+                return refused
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(args["content"], encoding="utf-8")
             return f"Wrote {args['path']} ({len(args['content'])} bytes)" + fake_store_warning(rel, args["content"])
@@ -895,6 +949,26 @@ def compact_messages(messages: list, keep_last: int = 4, keep_chars: int = 400) 
     return cut
 
 
+def trim_history(messages: list) -> None:
+    """Before each turn: file bodies the worker already wrote and old tool output leave the context. The file is
+    on disk and the worker can read it again; resending it every turn costs prefill time and pushes the task out."""
+    asst = [i for i, m in enumerate(messages) if m.get("role") == "assistant"]
+    for i in asst[:-1]:
+        for tc in messages[i].get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            if fn.get("name") not in ("write_file", "edit_file"):
+                continue
+            try:
+                a = json.loads(fn.get("arguments") or "{}") if isinstance(fn.get("arguments"), str) else dict(fn.get("arguments") or {})
+            except ValueError:
+                continue
+            for k in ("content", "old", "new"):
+                if isinstance(a.get(k), str) and len(a[k]) > 300:
+                    a[k] = a[k][:120] + f"\n[... {len(a[k]) - 120} chars, already in the file on disk ...]"
+            fn["arguments"] = json.dumps(a)
+    compact_messages(messages, keep_last=2, keep_chars=600)
+
+
 def fit_context(messages: list, ctx: int, max_tokens: int) -> str:
     """Compact old tool outputs until the prompt leaves room for the answer. Returns a note when it acted."""
     room = int(ctx * 0.9) - max_tokens
@@ -938,6 +1012,12 @@ def call_llm(api_url: str, model: str, messages: list, tools: list | None = None
             with urllib.request.urlopen(req, timeout=900) as resp:
                 data = json.loads(resp.read())
             dt = round(time.perf_counter() - t0, 2)
+            u = data.get("usage") or {}
+            LLM_STATS["calls"] += 1
+            LLM_STATS["seconds"] += dt
+            LLM_STATS["prompt"] += u.get("prompt_tokens", 0)
+            LLM_STATS["out"] += u.get("completion_tokens", 0)
+            LLM_STATS["reasoning"] += (u.get("completion_tokens_details") or {}).get("reasoning_tokens", 0) or 0
             ch = data["choices"][0]
             return ch["message"], ch.get("finish_reason"), data.get("usage") or {}, dt
         except Exception as e:
@@ -2152,6 +2232,9 @@ def split_task_recursively(root: pathlib.Path, api_url: str, model: str, task: d
 def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict, prior_error: str = "", dep_context: str = "",
                         lessons: str = "") -> tuple[bool, str]:
     """Run a single atomic task in a FRESH context window (Ralph Loop), then run verify_cmd."""
+    if knob("STACK_VERIFY", "0") and not task.get("build_fix"):
+        # the project's own build and tests check the task: planner-written checks often test nothing
+        task["verify_cmd"] = build_cmd(root, resolve_stack(root)) or task.get("verify_cmd") or ""
     task["verify_cmd"] = localize_cmd(task.get("verify_cmd") or "", root)
     contract = (forge_dir(root) / "CONTRACT.md").read_text(encoding="utf-8")
     files = list_project_files(root)
@@ -2166,10 +2249,13 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
     sys_prompt = (
         "You are an autonomous local coding worker operating in a fresh-context Ralph Loop.\n"
         "Implement ONLY the assigned atomic task cleanly, following CONTRACT.md strictly.\n"
-        "Use write_file to create/update files and run_bash to test them. write_file only accepts the Files Owned. "
+        + ("Use edit_file to change files that exist and write_file only for new files; run_bash to test. "
+           "Both only accept the Files Owned. " if knob("EDIT", "0") else
+           "Use write_file to create/update files and run_bash to test them. write_file only accepts the Files Owned. ") +
         "Use the real exports shown under Dependency Code; never guess names. "
         "After each edit the forge runs the verify command and shows you its result. Stop once it passes."
         + (f"\n{lessons}" if lessons else "")
+        + ("\n/no_think" if knob("NOTHINK", "0") else "")
     )
     user_parts = [
         f"## Assigned Task [{task['id']}]: {task['title']}\n{task['description']}",
@@ -2208,12 +2294,15 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
     written: set[str] = set()
     cause_lines = list(task.get("investigation_targets") or [])
     for turn in range(1, 9):
-        msg, finish, usage, dt = call_llm(api_url, model, messages, tools=WORKER_TOOLS, max_tokens=8192)
+        if knob("TRIM", "0") and turn > 1:
+            trim_history(messages)
+        msg, finish, usage, dt = call_llm(api_url, model, messages, tools=worker_tools(), max_tokens=8192)
         tcs = msg.get("tool_calls") or []
         content = msg.get("content") or ""
         print(
             f"  [worker:{task['id']}] turn={turn} dt={dt}s tcs={len(tcs)} "
-            f"in={usage.get('prompt_tokens',0)} out={usage.get('completion_tokens',0)}",
+            f"in={usage.get('prompt_tokens',0)} out={usage.get('completion_tokens',0)} "
+            f"think={(usage.get('completion_tokens_details') or {}).get('reasoning_tokens', 0)}",
             flush=True,
         )
         if content.strip():
@@ -2233,9 +2322,9 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
                 res = f"ERROR parsing JSON args: {e}"
             else:
                 res = exec_tool(root, fn["name"], args, allowed=owned)
-                if fn["name"] == "write_file" and res.startswith("ERROR"):
+                if fn["name"] in ("write_file", "edit_file") and res.startswith("ERROR"):
                     print(f"  [worker:{task['id']}] write refused: {res[:200]}", flush=True)
-                if fn["name"] == "write_file" and res.startswith("Wrote"):
+                if fn["name"] in ("write_file", "edit_file") and res.startswith("Wrote"):
                     if owned and set(owned) - set(task.get("files_owned") or []):
                         task["files_owned"] = sorted(owned)
                         print(f"  [worker:{task['id']}] files_owned widened on request: {args.get('path')}", flush=True)
@@ -2903,7 +2992,7 @@ def check_serves(root: pathlib.Path, timeout: int = 90) -> str | None:
 
 
 RS_MOD = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;", re.M)
-NOT_IMPL_RX = re.compile(r"NOT_IMPLEMENTED|from_u16\(\s*501\s*\)|status(?:_code)?\s*[=(]\s*501\b|\b501\s*[,)]|HTTPStatus\.NOT_IMPLEMENTED"
+HTTP501_RX = re.compile(r"NOT_IMPLEMENTED|from_u16\(\s*501\s*\)|status(?:_code)?\s*[=(]\s*501\b|\b501\s*[,)]|HTTPStatus\.NOT_IMPLEMENTED"
                          r"|raise NotImplementedError|todo!\(|unimplemented!\(")
 
 
@@ -2937,7 +3026,7 @@ def stub_handlers(root: pathlib.Path) -> list[str]:
         if re.search(r"(^|/)tests?(/|_)|_test\.|\.test\.|(^|/)test_|(^|/)acceptance/", str(rel)):
             continue
         for i, line in enumerate(f.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
-            if NOT_IMPL_RX.search(line) and not line.strip().startswith(("//", "#")):
+            if HTTP501_RX.search(line) and not line.strip().startswith(("//", "#")):
                 hits.append(f"{rel}:{i}: {line.strip()[:120]}")
     return hits[:20]
 

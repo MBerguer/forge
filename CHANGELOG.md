@@ -2,6 +2,15 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.41] - 2026-12-08
+
+### Fixed
+- The worker crashed on Rust trait errors. In 0.5.38 the regex for 501 stub handlers took the name `NOT_IMPL_RX`, and that name already held the regex for "X is not a Trait" errors. `investigate()` then read a group that did not exist and raised `IndexError`. The stub regex is now `HTTP501_RX`. A new test fails when any module-level name is defined twice.
+
+### Added
+- `forge_ab.py`: an A/B bench for worker settings. It replays real tasks from the commit where each one started, in a fresh worktree, and reports pass rate, wall time, LLM time and tokens per setting. Results are saved per pair, so a stopped bench resumes.
+- Worker knobs for the bench, all off by default: `FORGE_EDIT` (an `edit_file` tool for small diffs), `FORGE_NOTHINK` (no thinking), `FORGE_STACK_VERIFY` (the stack build command as verify), `FORGE_TRIM` (smaller history between turns). The worker also counts LLM calls, seconds and tokens in `LLM_STATS`.
+
 ## [0.5.40] - 2026-12-08
 
 ### Fixed
