@@ -9,6 +9,12 @@ lf = importlib.util.module_from_spec(spec); spec.loader.exec_module(lf)
 import tempfile
 R = pathlib.Path(tempfile.mkdtemp()); results = []
 def check(name, cond): results.append((name, bool(cond)))
+def _safe(fn):
+    """An exception in one test is a FAIL with its traceback; the other tests still run."""
+    try:
+        return bool(fn())
+    except Exception:
+        import traceback; traceback.print_exc(); return False
 
 # fake-pass detector: flags skip/unreachable, leaves real results alone
 check("flags server not reachable", lf.find_fake_pass("  ~ GET /x (server not reachable — test structure verified)"))
@@ -671,16 +677,17 @@ def test_bin_env_finds_built_programs():
     assert "target/debug" in fq.bin_env(d)["PATH"].split(":")[0]
     assert "os.environ[\"PATH\"]" in fq.HARNESS
     return True
-results.append(("bin_env_finds_built_programs", test_bin_env_finds_built_programs()))
+results.append(("bin_env_finds_built_programs", _safe(test_bin_env_finds_built_programs)))
 
 
 def test_check_serves_expands_port():
     import tempfile, json
     d = pathlib.Path(tempfile.mkdtemp()); (d / ".forge").mkdir()
     (d / ".forge" / "gate.json").write_text(json.dumps({"run_cmd": "python3 -m http.server --bind 127.0.0.1 $PORT"}))
-    assert lf.check_serves(d, timeout=20) is None
+    msg = lf.check_serves(d, timeout=20)
+    assert msg is None, msg
     return True
-results.append(("check_serves expands $PORT in run_cmd", test_check_serves_expands_port()))
+results.append(("check_serves expands $PORT in run_cmd", _safe(test_check_serves_expands_port)))
 
 
 def test_harness_accepts_list_args_and_data_dir():
@@ -696,7 +703,7 @@ def test_harness_accepts_list_args_and_data_dir():
     p = subprocess.run([sys.executable, "-c", code], cwd=str(d), capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
     return True
-results.append(("harness accepts list args and self.data_dir", test_harness_accepts_list_args_and_data_dir()))
+results.append(("harness accepts list args and self.data_dir", _safe(test_harness_accepts_list_args_and_data_dir)))
 
 
 def test_stall_and_stale_rounds():
@@ -710,7 +717,7 @@ def test_stall_and_stale_rounds():
     assert lf.drop_stale_rounds(tasks, 2) == ["I1-T2"]
     assert [t["id"] for t in tasks] == ["I1-T1", "I2-T1", "T4"] and tasks[2]["depends_on"] == []
     return True
-results.append(("stall waits for the plan; a new fix round drops stale ones", test_stall_and_stale_rounds()))
+results.append(("stall waits for the plan; a new fix round drops stale ones", _safe(test_stall_and_stale_rounds)))
 
 
 def test_routes_claimed_and_checked():
@@ -724,7 +731,7 @@ def test_routes_claimed_and_checked():
     assert lf.match_failure(lf.route_report(miss, ["src/main.rs"])) == "not_routed"
     assert lf.MAIN_MARK.search("#[tokio::main]\nasync fn main() {}")
     return True
-results.append(("routes a task claims must answer on the real server", test_routes_claimed_and_checked()))
+results.append(("routes a task claims must answer on the real server", _safe(test_routes_claimed_and_checked)))
 
 
 def test_runtime_files_leave_git():
@@ -739,7 +746,7 @@ def test_runtime_files_leave_git():
     assert out.split() == [".forge/tasks.json"], out
     assert (d / ".forge" / "supervisor.json").exists()
     return True
-results.append(("forge runtime files leave git, tasks.json stays", test_runtime_files_leave_git()))
+results.append(("forge runtime files leave git, tasks.json stays", _safe(test_runtime_files_leave_git)))
 
 
 def test_gate_keeps_routes():
@@ -753,7 +760,7 @@ def test_gate_keeps_routes():
     ok, out = lf.run_gate(d, {"id": "none", "gate": []})
     assert not ok and "NOT ROUTED" in out and "GET /a" in out, out
     return True
-results.append(("gate fails when a route that answered is gone", test_gate_keeps_routes()))
+results.append(("gate fails when a route that answered is gone", _safe(test_gate_keeps_routes)))
 
 
 def test_split_folds_check_only_children():
@@ -766,7 +773,7 @@ def test_split_folds_check_only_children():
     assert kids[0]["must_route"] == ["POST /calls"]
     assert "POST /calls" in lf.proof_text(parent)
     return True
-results.append(("split folds check-only children so the proof lands on code", test_split_folds_check_only_children()))
+results.append(("split folds check-only children so the proof lands on code", _safe(test_split_folds_check_only_children)))
 
 def test_skeleton_must_serve_and_test_only_widen():
     tasks = [{"id": "T1", "files_owned": []}, {"id": "T2", "files_owned": []}]
@@ -778,7 +785,7 @@ def test_skeleton_must_serve_and_test_only_widen():
     assert lf.widen_test_only(kids) == ["b"] and "src/server.rs" in kids[1]["files_owned"]
     assert lf.fail_line("running 1 test\nthread 'x' panicked at tests/a.rs:9\nerror: test failed, to rerun") .startswith("thread 'x' panicked")
     return True
-results.append(("skeleton must serve, test-only child may fix code, failure reason line", test_skeleton_must_serve_and_test_only_widen()))
+results.append(("skeleton must serve, test-only child may fix code, failure reason line", _safe(test_skeleton_must_serve_and_test_only_widen)))
 
 
 def test_dash_now_status():
@@ -793,7 +800,7 @@ def test_dash_now_status():
     assert "T1.3" in n["text"] and "intento 2 de 3" in n["text"] and "turno 5" in n["text"], n
     assert n["fail"]["why"] == "panicked at x" and n["warn"]
     return True
-results.append(("dashboard says what the run is doing now", test_dash_now_status()))
+results.append(("dashboard says what the run is doing now", _safe(test_dash_now_status)))
 
 
 def test_error_hints():
@@ -801,7 +808,7 @@ def test_error_hints():
     assert "Router<()>" in lf.error_hints(e) and "KNOWN FIX" in lf.with_diagnosis(e, "logic")
     assert lf.error_hints("plain test failure") == ""
     return True
-results.append(("known fixes for repeated stack errors", test_error_hints()))
+results.append(("known fixes for repeated stack errors", _safe(test_error_hints)))
 
 
 def test_investigate_follows_the_type():
@@ -824,7 +831,7 @@ def test_investigate_follows_the_type():
     assert lf.untouched_targets(d, inv["targets"]) == []
     assert lf.investigate(d, "assertion failed: left == right")["text"] == ""
     return True
-results.append(("investigation follows the error to the line that makes the wrong type", test_investigate_follows_the_type()))
+results.append(("investigation follows the error to the line that makes the wrong type", _safe(test_investigate_follows_the_type)))
 
 
 def test_investigate_runtime_finds_stubs():
@@ -839,7 +846,7 @@ def test_investigate_runtime_finds_stubs():
     (d / "src" / "server.rs").write_text("pub async fn serve() { axum::serve(l, app).await }\n")
     assert lf.investigate_runtime(d, {"id": "x"}, probe=False)["text"] == ""
     return True
-results.append(("runtime investigation finds stubs the test depends on", test_investigate_runtime_finds_stubs()))
+results.append(("runtime investigation finds stubs the test depends on", _safe(test_investigate_runtime_finds_stubs)))
 
 
 def test_product_first_nudge():
@@ -848,7 +855,7 @@ def test_product_first_nudge():
     assert lf.test_only_nudge({"tests/a.rs"}, ["tests/a.rs"]) == ""
     assert lf.fail_line("struct CustomerCmd not found in scope\nNOT SERVING: x exited 1") == "NOT SERVING: x exited 1"
     return True
-results.append(("a test-only edit is sent back to the product code", test_product_first_nudge()))
+results.append(("a test-only edit is sent back to the product code", _safe(test_product_first_nudge)))
 
 
 def test_database_files_leave_git():
@@ -861,7 +868,7 @@ def test_database_files_leave_git():
     tracked = subprocess.run("git ls-files", shell=True, cwd=d, capture_output=True, text=True).stdout.split()
     assert "app.db" not in tracked and "main.rs" in tracked and (d / "app.db").exists()
     return True
-results.append(("database files leave git and stay on disk", test_database_files_leave_git()))
+results.append(("database files leave git and stay on disk", _safe(test_database_files_leave_git)))
 
 
 def test_owned_file_on_request_and_fake_store():
@@ -883,7 +890,7 @@ def test_owned_file_on_request_and_fake_store():
     assert "WARNING: src/server.rs line 1" in w
     assert any("in-memory store" in h["text"] for h in lf.find_stubs(d))
     return True
-results.append(("a product file asked for twice is granted, in-memory stores are flagged", test_owned_file_on_request_and_fake_store()))
+results.append(("a product file asked for twice is granted, in-memory stores are flagged", _safe(test_owned_file_on_request_and_fake_store)))
 
 
 def test_gate_rejects_in_memory_store():
@@ -899,7 +906,7 @@ def test_gate_rejects_in_memory_store():
     (d / "src/server.rs").write_text("fn s(){}\n#[cfg(test)]\nmod t { fn b(){ Connection::open_in_memory(); } }\n")
     assert lf.run_gate(d, stack)[0]
     return True
-results.append(("the gate fails while product code keeps data in memory", test_gate_rejects_in_memory_store()))
+results.append(("the gate fails while product code keeps data in memory", _safe(test_gate_rejects_in_memory_store)))
 
 
 def test_budget_extension():
@@ -916,7 +923,7 @@ def test_budget_extension():
     assert fa.extension_hours([T("T1", "done")], 3.0, 1, 0, 0)[0] == 0
     assert fa.extension_hours(tasks, 40.0, 1, 0, 0)[0] == fa.MAX_EXTEND_HOURS
     return True
-results.append(("the supervisor extends a used budget while the run makes progress", test_budget_extension()))
+results.append(("the supervisor extends a used budget while the run makes progress", _safe(test_budget_extension)))
 
 
 def test_context_compaction_and_task_cap():
@@ -934,7 +941,7 @@ def test_context_compaction_and_task_cap():
     assert lf.loaded_context("http://127.0.0.1:9/v1", "m") == 16384
     del os.environ["FORGE_CTX"]; lf._CTX.clear()
     return True
-results.append(("old tool output is compacted to fit the window, a task has a time cap", test_context_compaction_and_task_cap()))
+results.append(("old tool output is compacted to fit the window, a task has a time cap", _safe(test_context_compaction_and_task_cap)))
 
 
 def test_rejected_options_found_and_checked():
@@ -967,7 +974,7 @@ def test_rejected_options_found_and_checked():
     out = fq.cli_errors(tr)
     assert out.splitlines()[0].startswith("3 call(s): error: unexpected argument '--x' found") and "exit 1 with no output" in out
     return True
-results.append(("options the program rejects are found in the tests' own calls and checked", test_rejected_options_found_and_checked()))
+results.append(("options the program rejects are found in the tests' own calls and checked", _safe(test_rejected_options_found_and_checked)))
 
 
 def test_entry_point_fault_goes_first():
@@ -989,7 +996,7 @@ def test_entry_point_fault_goes_first():
     finally:
         lf.fq.acceptance_files, lf.fq.run_acceptance = saved
     return True
-results.append(("an entry-point fault the tests show goes before the stuck task", test_entry_point_fault_goes_first()))
+results.append(("an entry-point fault the tests show goes before the stuck task", _safe(test_entry_point_fault_goes_first)))
 
 
 def test_harness_tolerates_own_setup():
@@ -1008,7 +1015,7 @@ def test_harness_tolerates_own_setup():
     r = fq.run_acceptance(d)
     assert (r["passed"], r["total"]) == (1, 1), r["out"][-500:]
     return True
-results.append(("the harness starts the app and takes data_dir even when a test overrides setup", test_harness_tolerates_own_setup()))
+results.append(("the harness starts the app and takes data_dir even when a test overrides setup", _safe(test_harness_tolerates_own_setup)))
 
 
 def test_data_dir_fault_and_split_values():
@@ -1032,7 +1039,7 @@ def test_data_dir_fault_and_split_values():
     assert "{v} w" in (d / "acceptance/test_a.py").read_text()
     assert fq.quote_split_values(d, tr) == []
     return True
-results.append(("a missing data dir is a product fault, split test values get quoted", test_data_dir_fault_and_split_values()))
+results.append(("a missing data dir is a product fault, split test values get quoted", _safe(test_data_dir_fault_and_split_values)))
 
 
 def test_harness_api_variants_and_failure_groups():
@@ -1066,7 +1073,7 @@ def test_harness_api_variants_and_failure_groups():
     txt = (d / "acceptance/test_a.py").read_text()
     assert '--name "Bob Jones" --phone' in txt and "--name 'Jane Smith'\")" in txt
     return True
-results.append(("the harness takes data_dir and run_cmd, sniffs JSON, hides cargo noise, groups failures", test_harness_api_variants_and_failure_groups()))
+results.append(("the harness takes data_dir and run_cmd, sniffs JSON, hides cargo noise, groups failures", _safe(test_harness_api_variants_and_failure_groups)))
 
 
 def test_sleep_does_not_spend_budget():
@@ -1085,7 +1092,7 @@ def test_sleep_does_not_spend_budget():
     finally:
         tm.time = real_time
     return True
-results.append(("sleep: the budget and the stall timer count only awake time", test_sleep_does_not_spend_budget()))
+results.append(("sleep: the budget and the stall timer count only awake time", _safe(test_sleep_does_not_spend_budget)))
 
 
 def test_acceptance_reference_follows_harness():
@@ -1101,7 +1108,7 @@ def test_acceptance_reference_follows_harness():
     ar, err = lf.acceptance_verdict(d, {"id": "T9"}, state)
     assert "ACCEPTANCE REGRESSION" in err  # same harness and tests: 4 -> 0 is a real drop
     return True
-results.append(("a score measured with another harness or other tests is no regression reference", test_acceptance_reference_follows_harness()))
+results.append(("a score measured with another harness or other tests is no regression reference", _safe(test_acceptance_reference_follows_harness)))
 
 
 def test_green_build_closes_stale_fix():
@@ -1116,7 +1123,7 @@ def test_green_build_closes_stale_fix():
         lf.run_gate = real
     assert state["tasks"][0]["status"] == "done"
     return True
-results.append(("a build-fix task still open when the build is green gets closed", test_green_build_closes_stale_fix()))
+results.append(("a build-fix task still open when the build is green gets closed", _safe(test_green_build_closes_stale_fix)))
 
 
 def test_split_crate_and_stub_handlers():
@@ -1140,7 +1147,7 @@ def test_split_crate_and_stub_handlers():
     (d / "src/main.rs").write_text("use dealer_line::{db, server};\nfn main() {}\n")
     assert lf.crate_split(d) == ("", [])
     return True
-results.append(("a main.rs that builds its own copy of lib modules, and 501 stubs, are entry-point faults", test_split_crate_and_stub_handlers()))
+results.append(("a main.rs that builds its own copy of lib modules, and 501 stubs, are entry-point faults", _safe(test_split_crate_and_stub_handlers)))
 
 
 
@@ -1158,7 +1165,7 @@ def test_no_shadowed_globals():
     vs = 'error[E0277]: the trait bound `Foo: Serialize` is not satisfied\n`Foo` is not a `Serialize`'
     lf.investigate(pathlib.Path(tempfile.mkdtemp()), vs, limit=500)
     return not dup or print(dup)
-results.append(("no module-level name is defined twice, and trait errors investigate without crashing", test_no_shadowed_globals()))
+results.append(("no module-level name is defined twice, and trait errors investigate without crashing", _safe(test_no_shadowed_globals)))
 
 
 def test_noop_and_stub_task_guards():
@@ -1175,8 +1182,9 @@ def test_noop_and_stub_task_guards():
         "Replace POST /calls stub handler", "make /sms answer 201 instead of 501", "Add customer search")]
     verify = [bool(lf.VERIFY_ONLY_RX.search(x)) for x in ("Final verification: all tests pass", "Fix server.rs")]
     return only_forge and code and len(stub) == 1 and texts == [True, True, False] and verify == [True, False]
-results.append(("a pass with no code change and a stub task that leaves every stub are caught", test_noop_and_stub_task_guards()))
+results.append(("a pass with no code change and a stub task that leaves every stub are caught", _safe(test_noop_and_stub_task_guards)))
 
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")
+raise SystemExit(0 if all(o for _, o in results) else 1)

@@ -478,14 +478,26 @@ def quote_split_values(root: pathlib.Path, trace: pathlib.Path) -> list[str]:
             offs = [0]
             for l in lines:
                 offs.append(offs[-1] + len(l))
+            pos = lambda rc: offs[rc[0] - 1] + rc[1]
+            fstarts = []  # Python 3.12+ splits an f-string into FSTRING_START, MIDDLE and END tokens (PEP 701)
             for tok in tokenize.generate_tokens(io.StringIO(text).readline):
-                lit = tok.string
-                if tok.type != tokenize.STRING or " --" not in " " + lit or lit.lstrip("rRbBuUfF")[:3] in ('"""', "'''"):
+                if tok.type == getattr(tokenize, "FSTRING_START", -1):
+                    fstarts.append(pos(tok.start))
+                    continue
+                if tok.type == getattr(tokenize, "FSTRING_END", -1) and fstarts:
+                    start = fstarts.pop()
+                    if fstarts:  # a nested f-string is handled with the outer one
+                        continue
+                    lit = text[start:pos(tok.end)]
+                elif tok.type == tokenize.STRING and not fstarts:
+                    start, lit = pos(tok.start), tok.string
+                else:
+                    continue
+                if " --" not in " " + lit or lit.lstrip("rRbBuUfF")[:3] in ('"""', "'''"):
                     continue
                 q = "'" if lit.endswith('"') else '"'
                 new = value.sub(lambda v: fix_value(v, q), lit)
                 if new != lit:
-                    start = offs[tok.start[0] - 1] + tok.start[1]
                     edits.append((start, start + len(lit), new))
         except (tokenize.TokenError, SyntaxError, IndentationError):
             continue
