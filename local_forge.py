@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.47"
+__version__ = "0.5.48"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -1141,6 +1141,37 @@ def call_llm(api_url: str, model: str, messages: list, tools: list | None = None
             print(f"[forge] LLM call error (attempt {attempt}/{retries}): {e} — retrying in {wait_s}s", flush=True)
             time.sleep(wait_s)
     raise RuntimeError(f"LLM call failed after {retries} retries: {last_err}")
+
+
+PROBE_TOOL = {"type": "function", "function": {"name": "write_file", "description": "Write a file.",
+              "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                             "required": ["path", "content"]}}}
+
+
+def model_uses_tools(api_url: str, model: str) -> bool | None:
+    """One small call: does this model answer with a tool call when it must? True, False, or None when the
+    server did not answer. A worker that only writes prose never edits a file (Strand-Rust-Coder: 0 tool calls
+    in 10 turns of the bench)."""
+    msgs = [{"role": "system", "content": "You edit files only by calling tools."},
+            {"role": "user", "content": "Create hello.txt with the text hi. Use the write_file tool."}]
+    for _ in range(2):  # one miss can be chance; two in a row is the model
+        try:
+            msg, _, _, _ = call_llm(api_url, model, msgs, tools=[PROBE_TOOL], max_tokens=512, retries=1)
+        except Exception:
+            return None
+        if msg.get("tool_calls"):
+            return True
+    return False
+
+
+def pick_worker(root: pathlib.Path, api_url: str, worker_model: str, fallback: str, fallback_url: str) -> tuple[str, str]:
+    """Keep the worker model when it calls tools. Otherwise use the Architect model, which plans with them."""
+    if worker_model == fallback or model_uses_tools(api_url, worker_model) is not False:
+        return worker_model, api_url
+    log_event(root, "worker_no_tools", {"model": worker_model, "now": fallback})
+    print(f"[forge] {worker_model} does not call tools, so it cannot edit files. The worker is now {fallback}.", flush=True)
+    append_progress(root, f"Worker `{worker_model}` made no tool call in the probe. Switched the worker to `{fallback}`.")
+    return fallback, fallback_url
 
 
 def load_tasks(root: pathlib.Path) -> dict:
@@ -3484,6 +3515,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
             append_progress(root, f"Startup recovery reset nodes to pending: {', '.join(recovered)}")
             print(f"[forge] Recovered nodes to pending: {', '.join(recovered)}", flush=True)
 
+        worker_model, api_url = pick_worker(root, api_url, worker_model, architect_model, arch_url)
         untracked = ensure_ignores(root, stack["id"])
         if untracked:
             log_event(root, "build_output_untracked", {"dirs": untracked})

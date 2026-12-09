@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.48]
+
+### Added
+- At start, one small probe checks that the worker model answers with tool calls. If it never does, the worker becomes the Architect model (event `worker_no_tools`). Strand-Rust-Coder-14B made 0 tool calls in 10 bench turns and passed 0/5 tasks. The current worker passes 4/5.
+
 ## [0.5.47]
 
 ### Fixed

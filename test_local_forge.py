@@ -1262,6 +1262,22 @@ def test_blocked_task_keeps_its_carry():
     return tasks[1].get("carry_in", {}).get("errors") == 1 and "carry_in" not in tasks[0] and retry_first and lf.CARRY_RETRIES >= 1
 results.append(("a task that blocks close to building retries from that code, and a replan keeps it", _safe(test_blocked_task_keeps_its_carry)))
 
+
+def test_worker_without_tools_is_replaced():
+    orig = lf.call_llm
+    answers = {"prose": {"content": "Done, the file is written."}, "tools": {"tool_calls": [{"id": "1"}]}}
+    lf.call_llm = lambda url, model, *a, **k: (answers[model], "stop", {}, 0.1)
+    r = pathlib.Path(tempfile.mkdtemp()); (r / ".forge").mkdir()
+    try:
+        swapped = lf.pick_worker(r, "u1", "prose", "tools", "u2") == ("tools", "u2")
+        kept = lf.pick_worker(r, "u1", "tools", "arch", "u2") == ("tools", "u1")
+        lf.call_llm = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down"))
+        unknown = lf.pick_worker(r, "u1", "prose", "tools", "u2") == ("prose", "u1")
+    finally:
+        lf.call_llm = orig
+    return swapped and kept and unknown and "worker_no_tools" in (r / ".forge/events.jsonl").read_text()
+results.append(("a worker model that never calls tools is replaced by the Architect model", _safe(test_worker_without_tools_is_replaced)))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")
