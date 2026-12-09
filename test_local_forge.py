@@ -1160,6 +1160,23 @@ def test_no_shadowed_globals():
     return not dup or print(dup)
 results.append(("no module-level name is defined twice, and trait errors investigate without crashing", test_no_shadowed_globals()))
 
+
+def test_noop_and_stub_task_guards():
+    r = pathlib.Path(tempfile.mkdtemp())
+    subprocess.run("git init -q && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init", shell=True, cwd=r)
+    (r / ".forge").mkdir()
+    (r / ".forge" / "tasks.json").write_text("{}")
+    only_forge = not lf.source_changed(r)
+    (r / "src").mkdir()
+    (r / "src" / "server.rs").write_text('fn f() { (StatusCode::NOT_IMPLEMENTED, "") }\n')
+    code = lf.source_changed(r)
+    stub = lf.stub_handlers(r)
+    texts = [bool(lf.STUB_TASK_RX.search(x)) for x in (
+        "Replace POST /calls stub handler", "make /sms answer 201 instead of 501", "Add customer search")]
+    verify = [bool(lf.VERIFY_ONLY_RX.search(x)) for x in ("Final verification: all tests pass", "Fix server.rs")]
+    return only_forge and code and len(stub) == 1 and texts == [True, True, False] and verify == [True, False]
+results.append(("a pass with no code change and a stub task that leaves every stub are caught", test_noop_and_stub_task_guards()))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

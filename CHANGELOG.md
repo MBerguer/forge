@@ -2,6 +2,16 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.42] - 2026-12-09
+
+### Fixed
+- Tasks were marked done without any code change. In dealerline-5 three tasks titled "replace the stub handlers" passed a `cargo check` verify and committed only `.forge` files, and the three 501 stubs stayed. Two new checks run after the verify passes:
+  - A task whose title or description talks about stubs, 501 or NOT_IMPLEMENTED must leave fewer stub lines than it found. This works for every task, so a split cannot lose it.
+  - A task that changed no file outside `.forge` gets one more attempt with the message "NO CODE CHANGED". A second pass with no change is accepted and logged as `noop_accepted`, because the work may already be done. Build-fix tasks and tasks whose title starts with verify, check, confirm, audit, review, run or validate are exempt.
+
+### Changed
+- `forge_ab.py`: a gate already red at the start commit no longer fails the task, and `--label` keeps the results of other models apart.
+
 ## [0.5.41] - 2026-12-08
 
 ### Fixed

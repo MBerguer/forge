@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.41"
+__version__ = "0.5.42"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -3031,6 +3031,16 @@ def stub_handlers(root: pathlib.Path) -> list[str]:
     return hits[:20]
 
 
+STUB_TASK_RX = re.compile(r"\bstubs?\b|\b501\b|NOT_IMPLEMENTED|not[ _]implemented", re.I)
+VERIFY_ONLY_RX = re.compile(r"^\s*(final\s+)?(verif|check|confirm|audit|review|run\b|validate)", re.I)
+
+
+def source_changed(root: pathlib.Path) -> bool:
+    """True when the working tree has changes outside .forge. Tasks start from a clean tree."""
+    _, diff, _ = run_sh("git status --porcelain -- . ':!.forge'", root)
+    return bool(diff.strip())
+
+
 def stub_fault(root: pathlib.Path, evidence: str) -> tuple[str, list[str]]:
     """Acceptance tests get 501 from handlers that are still stubs: report the stub lines."""
     n = sum(int(m.group(1)) for m in re.finditer(r"^(\d+) test\(s\): AssertionError: 501 != ", evidence or "", re.M))
@@ -3415,6 +3425,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 git_rollback_working_tree(root)
                 log_event(root, "tree_cleaned", {"id": task["id"]})
             lessons = fq.lessons_block(stack["id"])
+            stubs0 = len(stub_handlers(root))  # a task about stubs must leave fewer of them
             cap_s = task_cap_s(max_hours)
             while task["attempts"] < task.get("max_attempts", 3) and awake() < deadline and task.get("spent_s", 0) < cap_s:
                 task["attempts"] += 1
@@ -3440,6 +3451,27 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                         task["files_owned"] = sorted(set(task.get("files_owned") or []) | {h.split(":", 1)[0] for h in left})
                         passed, last_err = False, "STUB HANDLERS LEFT: these lines still answer 501 Not Implemented:\n" + "\n".join(left)
                         print(f"[forge] {task['id']} passed its verify but {len(left)} stub handler(s) still answer 501.", flush=True)
+                if passed and stubs0 and not task.get("build_fix") and STUB_TASK_RX.search(f"{task['title']} {task.get('description', '')}"):
+                    left = stub_handlers(root)
+                    if len(left) >= stubs0:
+                        task["files_owned"] = sorted(set(task.get("files_owned") or []) | {h.split(":", 1)[0] for h in left})
+                        passed, last_err = False, ("STUBS NOT REPLACED: this task is about stub handlers, but the same "
+                                                   f"{len(left)} line(s) still answer 501 Not Implemented:\n" + "\n".join(left)
+                                                   + "\nReplace the stubs this task names with the real work.")
+                        log_event(root, "stubs_unchanged", {"id": task["id"], "left": len(left)})
+                        print(f"[forge] {task['id']} passed its verify but left all {len(left)} stub handler(s) in place.", flush=True)
+                if passed and not task.get("build_fix") and not VERIFY_ONLY_RX.search(task["title"]) and not source_changed(root):
+                    # A pass with no code change proves only that the verify does not test the task. Ask once more,
+                    # then accept: the work may really be done already.
+                    task["noop_strikes"] = task.get("noop_strikes", 0) + 1
+                    if task["noop_strikes"] < 2:
+                        passed, last_err = False, ("NO CODE CHANGED: the verify passed, but you did not change any file. "
+                                                   f"The task asks for this work: {task['title']}\nMake the change in the "
+                                                   "Files Owned. If it is already done, say where, and change nothing.")
+                        log_event(root, "noop_rejected", {"id": task["id"]})
+                        print(f"[forge] {task['id']} passed its verify without changing any code.", flush=True)
+                    else:
+                        log_event(root, "noop_accepted", {"id": task["id"]})
                 if passed and task.get("must_flags"):
                     miss = check_flags(root, task["must_flags"], task.get("flag_examples"))
                     if miss:
