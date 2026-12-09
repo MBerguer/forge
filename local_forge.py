@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.44"
+__version__ = "0.5.45"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -688,6 +688,69 @@ def git_commit_all(root: pathlib.Path, msg: str) -> bool:
     return False
 
 
+# Ratchet: a failed task whose code is close to building hands that code to the task that replaces it.
+CHECK_CMDS = {"rust": "cargo check --all-targets --message-format=short", "node-ts": "npx --no-install tsc --noEmit --pretty false"}
+COMPILE_ERR_RX = re.compile(r"^(?:\S+:\d+:\d+: )?error(?:\[E\d+\])?: (?!aborting|could not compile)|\berror TS\d+:", re.M)
+CARRY_MAX_ERRORS = 8
+
+
+def compile_errors(root: pathlib.Path, stack_id: str) -> tuple[int | None, str]:
+    """Compile errors in the working tree, and the checker output. None when the stack has no separate compile step."""
+    cmd = CHECK_CMDS.get(stack_id)
+    if not cmd:
+        return None, ""
+    rc, out, err = run_sh(cmd, root, timeout=300)
+    text = (out + "\n" + err).strip()
+    if rc == 0:
+        return 0, text
+    return len(COMPILE_ERR_RX.findall(text)) or None, text
+
+
+def save_carry(root: pathlib.Path, task: dict, stack_id: str) -> dict | None:
+    """Before a failed task is rolled back, keep its code as a patch when it is close to building: at most
+    CARRY_MAX_ERRORS compile errors, and fewer than the code it started from. Each hand-over must be closer, so
+    a chain of failed tasks cannot pass the same broken code around."""
+    n, _ = compile_errors(root, stack_id)
+    base = task.get("carry_errors")
+    if n is None or n > CARRY_MAX_ERRORS or (base is not None and n >= base):
+        return None
+    if not source_changed(root):
+        return None
+    d = forge_dir(root) / "carry"
+    d.mkdir(exist_ok=True)
+    safe = re.sub(r"[^\w.-]", "_", task["id"])
+    patch = d / f"{safe}.patch"
+    run_sh("git add -A -- . ':(exclude).forge'", root)
+    rc, _, _ = run_sh(f"git diff --cached --binary -- . ':(exclude).forge' > '{patch}'", root)
+    _, names, _ = run_sh("git diff --cached --name-only -- . ':(exclude).forge'", root)
+    run_sh("git reset -q -- . ':(exclude).forge'", root)
+    if rc or not patch.exists() or not patch.stat().st_size:
+        return None
+    return {"patch": str(patch), "errors": n, "files": names.split()}
+
+
+def apply_carry(root: pathlib.Path, task: dict, stack_id: str) -> str:
+    """Put the carried code of a failed task into the clean tree. Returns the note for the worker, or ''."""
+    carry = task.pop("carry_in", None)
+    if not carry:
+        return ""
+    rc, _, err = run_sh(f"git apply --binary '{carry['patch']}'", root)
+    if rc:
+        log_event(root, "carry_dropped", {"id": task["id"], "why": err.strip()[:200]})
+        return ""
+    task["carry_errors"] = carry["errors"]
+    task["files_owned"] = sorted(set(task.get("files_owned") or []) | set(carry.get("files") or []))
+    n, out = compile_errors(root, stack_id)
+    log_event(root, "carry_applied", {"id": task["id"], "errors": n, "files": len(carry.get("files") or [])})
+    print(f"[forge] {task['id']} starts from the code of the failed task before it ({n} compile error(s) left).", flush=True)
+    head = (f"[forge] This task starts from the code of an earlier attempt. That code is already in the files: "
+            f"keep it and build on it. ")
+    if n:
+        errs = "\n".join(l for l in out.splitlines() if COMPILE_ERR_RX.search(l))[:2500]
+        return head + f"The build has {n} compile error(s) left. Fix these first:\n{errs}"
+    return head + "It compiles. Make the verify pass."
+
+
 def git_rollback_working_tree(root: pathlib.Path):
     """Put the tree back to HEAD after a failed node: staged and unstaged edits and untracked files, outside .forge."""
     # Keep .forge out of the rollback: tasks.json and progress.md must survive a failed node.
@@ -706,7 +769,8 @@ BUILD_OUTPUT = {"rust": ["target/"], "node": ["node_modules/", "dist/"], "node-t
                 "python": ["__pycache__/", ".venv/", ".pytest_cache/", "*.pyc"], "go": [], "java": ["target/", "build/"]}
 
 
-FORGE_RUNTIME = [".forge/events.jsonl", ".forge/supervisor.json", ".forge/forge.lock", ".forge/*.log", ".forge/*.tmp"]
+FORGE_RUNTIME = [".forge/events.jsonl", ".forge/supervisor.json", ".forge/forge.lock", ".forge/*.log", ".forge/*.tmp",
+                 ".forge/carry/"]
 
 
 DATA_FILES = ["*.db", "*.db-journal", "*.db-wal", "*.db-shm", "*.sqlite", "*.sqlite3"]
@@ -3444,6 +3508,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 log_event(root, "tree_cleaned", {"id": task["id"]})
             lessons = fq.lessons_block(stack["id"])
             stubs0 = len(stub_handlers(root))  # a task about stubs must leave fewer of them
+            last_err = apply_carry(root, task, stack["id"])
             cap_s = task_cap_s(max_hours)
             while task["attempts"] < task.get("max_attempts", 3) and awake() < deadline and task.get("spent_s", 0) < cap_s:
                 task["attempts"] += 1
@@ -3655,6 +3720,9 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                     save_tasks(root, state)
             else:
                 attempt_diff = capture_attempt_diff(root)
+                carry = save_carry(root, task, stack["id"])
+                if carry:
+                    log_event(root, "progress_carried", {"id": task["id"], "errors": carry["errors"]})
                 git_rollback_working_tree(root)
                 kind = task.get("last_diagnosis") or diagnose_failure(last_err)
                 overtime = task.get("spent_s", 0) >= cap_s
@@ -3669,6 +3737,8 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                         children = split_task_recursively(root, arch_url, architect_model, task, with_diagnosis(last_err, kind) + inv_text(task), attempt_diff)
                         if children:
                             task["status"] = "split"
+                            if carry:  # the first step continues from the failed code
+                                children[0]["carry_in"] = carry
                             idx = tasks.index(task)
                             tasks[idx + 1 : idx + 1] = children
                             rewire_dependencies(tasks, task["id"], children[-1]["id"])
@@ -3686,6 +3756,8 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                         task["verify_repaired"] = False
                         task["attempts"] = 0
                         task["status"] = "pending"  # next_ready_task only picks pending nodes
+                        if carry:
+                            task["carry_in"] = carry
                         log_event(root, "task_rewritten", {"id": task["id"], "depth": task["depth"]})
                         append_progress(root, f"Rewrote `{task['id']}` (description and verify_cmd) after depth-limit failure.")
                         save_tasks(root, state)

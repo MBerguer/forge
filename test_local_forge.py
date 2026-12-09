@@ -1203,6 +1203,32 @@ def test_check_only_tasks():
     return ok and not lf.check_only(r, {"title": "Run the build", "build_fix": True})
 results.append(("a task that only re-runs the tests closes without a worker", _safe(test_check_only_tasks)))
 
+
+def test_ratchet_carries_close_code():
+    r = pathlib.Path(tempfile.mkdtemp())
+    subprocess.run("git init -q && git config user.email t@t && git config user.name t && mkdir -p src .forge "
+                   "&& echo ok > src/a.rs && git add -A && git commit -qm init", shell=True, cwd=r)
+    lf.CHECK_CMDS["fake"] = ("n=$(grep -c BAD src/a.rs); i=0; while [ $i -lt $n ]; do "
+                             "echo \"src/a.rs:1:1: error[E0308]: bad\"; i=$((i+1)); done; echo 'error: could not compile'; [ $n -eq 0 ]")
+    w = lambda n: (r / "src/a.rs").write_text("ok\n" + "BAD\n" * n)
+    parent = {"id": "T1"}
+    w(9)
+    too_far = lf.save_carry(r, parent, "fake") is None
+    w(2)
+    carry = lf.save_carry(r, parent, "fake")
+    lf.git_rollback_working_tree(r)
+    clean = (r / "src/a.rs").read_text() == "ok\n"
+    child = {"id": "T1.1", "carry_in": carry, "files_owned": []}
+    note = lf.apply_carry(r, child, "fake")
+    applied = (r / "src/a.rs").read_text().count("BAD") == 2 and "2 compile error" in note and child["carry_errors"] == 2
+    owns = "src/a.rs" in child["files_owned"] and "carry_in" not in child
+    same = lf.save_carry(r, child, "fake") is None  # no closer: no hand-over
+    w(1)
+    closer = (lf.save_carry(r, child, "fake") or {}).get("errors") == 1
+    unknown = lf.compile_errors(r, "python")[0] is None
+    return too_far and carry["errors"] == 2 and clean and applied and owns and same and closer and unknown
+results.append(("a failed task close to building hands its code on, only when each hand-over is closer", _safe(test_ratchet_carries_close_code)))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

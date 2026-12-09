@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.45] - 2026-12-09
+
+### Added
+- Ratchet for failed tasks. Before, a task that failed all its attempts was rolled back, and the tasks that replaced it (its split children, or its rewrite) started from zero. In dealerline-5 the children of a Rust task found and fixed the same compile errors again and again (a missing `chrono`, a missing `.collect()`). Now, when the failed code has at most 8 compile errors, it is saved as a patch in `.forge/carry/` and the first child (or the rewritten task) starts from it, with the remaining compile errors in its prompt. A hand-over only happens when the code has fewer errors than the code the task started from, so a chain of failures cannot pass the same broken code around. The rollback still happens, so other tasks always see a tree that builds. It works for the Rust and TypeScript stacks, which have a separate compile step. Events: `progress_carried`, `carry_applied`, `carry_dropped`.
+
 ## [0.5.44] - 2026-12-09
 
 ### Changed
