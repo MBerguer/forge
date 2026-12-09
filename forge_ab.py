@@ -100,6 +100,7 @@ def main():
     ap.add_argument("--attempts", type=int, default=2)
     ap.add_argument("--model", default=lf.DEFAULT_MODEL)
     ap.add_argument("--api", default=lf.DEFAULT_API)
+    ap.add_argument("--label", default="", help="suffix for the config name in results, e.g. the model")
     ap.add_argument("--report", action="store_true", help="only print the report of results so far")
     a = ap.parse_args()
     project = pathlib.Path(a.project).expanduser().resolve()
@@ -116,9 +117,10 @@ def main():
     seen = {(r["task"], r["config"]) for r in rows if "error" not in r}
     for tid in a.tasks.split(","):  # task-major: a partial bench still compares every config on the same tasks
         for config in a.configs.split(","):
-            if (tid, config) in seen:
+            name = f"{config}@{a.label}" if a.label else config
+            if (tid, name) in seen:
                 continue
-            print(f"[ab] {dt.datetime.now():%H:%M} {tid} / {config}", flush=True)
+            print(f"[ab] {dt.datetime.now():%H:%M} {tid} / {name}", flush=True)
             try:
                 r = replay(project, tasks[tid], start_commit(project, tid), config, a.attempts, a.model, a.api, work)
             except Exception as ex:  # one broken pair must not end the bench; the error is a finding too
@@ -126,6 +128,7 @@ def main():
                 r = {"task": tid, "config": config, "error": traceback.format_exc()[-600:]}
                 sh(f"git worktree prune", project)
             print(f"[ab] -> {r}", flush=True)
+            r["config"] = name
             rows.append(r)
             with out.open("a") as fh:
                 fh.write(json.dumps(r) + "\n")
