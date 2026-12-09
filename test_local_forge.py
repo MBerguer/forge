@@ -322,6 +322,7 @@ good = {"milestone": 1, "tasks": [{"id": "T1", "title": "x", "description": "", 
         "verify_cmd": "python3 -m unittest discover -s tests", "depth": 0, "status": "done", "attempts": 1, "max_attempts": 3}]}
 broken = {"milestone": 1, "tasks": [{"id": "T1", "title": "x"}]}   # no status: the run crashes with KeyError
 lf.save_tasks(X, broken)
+(X / ".forge" / "supervisor.json").write_text('{"restarts": 8}')  # an old supervisor used the crash budget: a new one starts at 0
 sp = subprocess.Popen([_sys.executable, str(HERE / "local_forge.py"), "supervise", "--dir", str(X), "--hours", "0.2"],
                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env={**_os.environ, "FORGE_BACKOFF_BASE": "6"})
 import time as _t

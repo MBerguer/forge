@@ -2,6 +2,12 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.49]
+
+### Fixed
+- The supervisor crash count carried over from earlier supervisors. dealerline-5 resumed with 8 of 8 crashes used, so one crash would end the run. A new supervisor now starts at 0.
+- A run that finishes tasks before it crashes resets the crash count, like the unblock count.
+
 ## [0.5.48]
 
 ### Added

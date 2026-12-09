@@ -610,7 +610,7 @@ def cmd_supervise(args) -> int:
     t0 = awake()
     deadline = t0 + args.hours * 3600
     sup.update({"pid": os.getpid(), "state": "running", "phase": "starting", "started": now_iso(), "deadline_ts": wall(deadline),
-                "restarts": sup.get("restarts", 0), "unblocks": 0, "replans": 0, "accept_retries": 0, "history": sup.get("history", [])[-30:]})
+                "restarts": 0, "unblocks": 0, "replans": 0, "accept_retries": 0, "history": sup.get("history", [])[-30:]})
     write_json(sup_path, sup)
 
     def save(**kw):
@@ -716,6 +716,11 @@ def cmd_supervise(args) -> int:
         if code == lf.EXIT_BLOCKED and done_count(project) > done_before and sup["unblocks"]:
             note(f"run {n} finished {done_count(project) - done_before} task(s) before it blocked, so the retry count starts again")
             sup["unblocks"] = 0
+        crashed = code not in (lf.EXIT_DONE, lf.EXIT_BUDGET, lf.EXIT_BLOCKED, lf.EXIT_ACCEPT_FAIL, lf.EXIT_LOCKED)
+        if crashed and done_count(project) > done_before and sup.get("restarts"):
+            # A run that finished tasks before it crashed made progress: the crash budget is for runs that do not.
+            note(f"run {n} finished {done_count(project) - done_before} task(s) before it ended, so the crash count starts again")
+            sup["restarts"] = 0
         sup["hours_left"] = round(max(0.0, (deadline - awake()) / 3600), 2)
         if code == lf.EXIT_ACCEPT_FAIL and best_acceptance(project) > acc_before and sup.get("accept_retries"):
             note(f"run {n} raised the acceptance score to {best_acceptance(project)}, so the fix retry count starts again")
