@@ -1229,6 +1229,25 @@ def test_ratchet_carries_close_code():
     return too_far and carry["errors"] == 2 and clean and applied and owns and same and closer and unknown
 results.append(("a failed task close to building hands its code on, only when each hand-over is closer", _safe(test_ratchet_carries_close_code)))
 
+
+def test_verify_faults_rust_hints_and_speed():
+    r = pathlib.Path(tempfile.mkdtemp()); (r / "tests").mkdir(); (r / "tests/a.rs").write_text("")
+    f = lambda vc: lf.verify_cmd_faults(vc, "rust", {"files_owned": ["tests/b.rs"]}, r)
+    ok = bool(f("cargo check 2>&1 | tee /tmp/x.txt && grep -qi 'error\\[' /tmp/x.txt && { echo bad; exit 1; }"))
+    ok = ok and not f("cargo check | tee /tmp/x.txt && (grep -qi 'error\\[E' /tmp/x.txt && { exit 1; } || true) && cargo test")
+    ok = ok and bool(f("cargo test | grep -q 'test result:.*failures: 0'")) and bool(f("cargo test && if [ 1 ]; then echo"))
+    ok = ok and bool(f("cargo test --test missing")) and not f("cargo test --test a") and not f("cargo test --test b")
+    ok = ok and not f("cargo check --all-targets && cargo test --all-targets")
+    hints, files = lf.rust_hints("src/c.rs:2:5: error[E0432]: unresolved import `chrono`\n"
+                                 "error[E0599]: no method named `collect` found for enum `Result<MappedRows<'_, F>>`")
+    ok = ok and len(hints) == 2 and "Cargo.toml" in files and "chrono" in hints[0] and lf.rust_hints("all fine")[0] == []
+    lf.SPEED.update(rates=[], warned=0.0)
+    fired = [bool(lf.note_speed(16000, 600, 95)) for _ in range(7)]
+    fast = lf.note_speed(16000, 600, 20)
+    lf.SPEED.update(rates=[], warned=0.0); lf.SPEED.pop("pending", None)
+    return ok and fired == [False] * 4 + [True, False, False] and fast is None
+results.append(("broken verify commands, Rust fixes by error code and a slow model are reported", _safe(test_verify_faults_rust_hints_and_speed)))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

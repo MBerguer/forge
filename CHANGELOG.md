@@ -2,6 +2,13 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.46] - 2026-12-09
+
+### Added
+- Pre-flight catches verify commands that fail whatever the code does. In dealerline-5 about a third of the failed attempts failed in the verify script itself, with code that compiled. Four new checks: the command is not valid shell (`bash -n`); a `grep -q 'error' ... && exit 1` that exits 1 when there is no error; a grep for `failures: 0`, which cargo never prints; and `cargo test --test NAME` when `tests/NAME.rs` does not exist and the task does not own it.
+- Known fixes for common Rust errors. When the compiler output shows one of nine error kinds seen in forge runs (unresolved crate or module, `query_map` without `collect`, a cloned `Mutex`, a non-Sync `Connection` in axum state, a missing `Display`, type annotations, `let mut`, moved values, axum handlers with different return types), the investigation adds a one-line fix. For a missing crate the worker may also edit `Cargo.toml`. Only the hints for errors present are shown, so the prompt stays small.
+- Slow model detection. forge tracks the decode speed of the model. When the median of recent calls falls under 15 tok/s, it logs `slow_llm` (at most once an hour) with the programs that use the most CPU, and writes it to progress.md. In dealerline-5 the speed fell from about 50 to 7 tok/s while other programs used 7 or more cores.
+
 ## [0.5.45] - 2026-12-09
 
 ### Added

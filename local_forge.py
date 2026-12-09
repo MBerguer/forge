@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.45"
+__version__ = "0.5.46"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -123,6 +123,41 @@ def worker_tools() -> list:
 
 # Token and time totals of every LLM call in this process: forge_ab.py and the run summary read them.
 LLM_STATS = {"calls": 0, "seconds": 0.0, "prompt": 0, "out": 0, "reasoning": 0}
+# Decode speed of recent calls. A local model shares the machine: other busy programs can cut its speed by 5x.
+SPEED = {"rates": [], "warned": 0.0}
+SLOW_TOK_S = 15
+
+
+def busy_programs(min_cpu: float = 30.0, limit: int = 5) -> list[str]:
+    """Programs that use the most CPU now, without the model server itself."""
+    try:
+        out = subprocess.run(["ps", "-axo", "pcpu=,args="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    rows = []
+    for line in out.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and re.match(r"^[\d.]+$", parts[0]) and float(parts[0]) >= min_cpu:
+            if not re.search(r"llama-server|LM Studio|lmstudio|ollama", parts[1]):
+                rows.append((float(parts[0]), parts[1][:90]))
+    return [f"{c:.0f}% {a}" for c, a in sorted(rows, reverse=True)[:limit]]
+
+
+def note_speed(prompt: int, out: int, dt: float) -> str | None:
+    """Track decode speed. Returns a report, at most once an hour, when the recent median falls under SLOW_TOK_S."""
+    d = dt - prompt * 0.0006  # prompt processing time, measured at about 0.6 s per 1K tokens
+    if out < 400 or d <= 2:
+        return None
+    SPEED["rates"] = (SPEED["rates"] + [out / d])[-8:]
+    r = sorted(SPEED["rates"])
+    med = r[len(r) // 2]
+    if len(r) < 5 or med >= SLOW_TOK_S or time.time() - SPEED["warned"] < 3600:
+        return None
+    SPEED["warned"] = time.time()
+    busy = busy_programs()
+    SPEED["pending"] = {"tok_s": round(med, 1), "busy": busy}
+    return (f"[forge] the model generates at {med:.0f} tok/s (normal is 40+). Programs using the CPU now:\n  "
+            + ("\n  ".join(busy) or "none found: check memory and swap"))
 
 
 # =========================
@@ -1082,6 +1117,9 @@ def call_llm(api_url: str, model: str, messages: list, tools: list | None = None
             LLM_STATS["prompt"] += u.get("prompt_tokens", 0)
             LLM_STATS["out"] += u.get("completion_tokens", 0)
             LLM_STATS["reasoning"] += (u.get("completion_tokens_details") or {}).get("reasoning_tokens", 0) or 0
+            slow = note_speed(u.get("prompt_tokens", 0), u.get("completion_tokens", 0), dt)
+            if slow:
+                print(slow, flush=True)
             ch = data["choices"][0]
             return ch["message"], ch.get("finish_reason"), data.get("usage") or {}, dt
         except Exception as e:
@@ -1352,6 +1390,45 @@ def _doc_example(path: pathlib.Path, line: int) -> str:
     return "\n".join(x for x in (m.group(1) if m else "").splitlines() if not x.lstrip().startswith("# "))[:900]
 
 
+# Short, known fixes for the Rust errors local models hit most in forge runs. Shown only when the error is present,
+# so the prompt stays small. (pattern over the compiler output, fix, extra file the worker may need to own)
+RUST_HINTS = [
+    (r"E04(?:32|33)\b.*(?:unresolved import|undeclared crate|use of undeclared)[^\n]*`(\w+)`",
+     "`{0}` is not found. If it is an external crate, add it under [dependencies] in Cargo.toml. "
+     "If it is your module, add `pub mod {0};` in src/lib.rs and import it as `crate::{0}`.", "Cargo.toml"),
+    (r"no method named `collect` found|MappedRows",
+     "rusqlite: `query_map` returns a Result. Write `stmt.query_map(params, |r| ...)?.collect::<Result<Vec<_>, _>>()?`.", None),
+    (r"E0277\b[^\n]*Mutex<[^\n]*Clone|the trait `Clone` is not implemented for `(?:std::sync::)?Mutex",
+     "A Mutex cannot be cloned. Keep shared state as `Arc<Mutex<T>>` and derive Clone on the struct that holds the Arc.", None),
+    (r"E0277\b[^\n]*(?:Send|Sync)\b[^\n]*(?:Connection|RefCell)",
+     "rusqlite::Connection is not Sync. In axum state use `Arc<Mutex<Connection>>` and lock it inside each handler.", None),
+    (r"doesn't implement `std::fmt::Display`|E0277\b[^\n]*Display",
+     "This type has no Display. Print it with `{{:?}}`, or turn JSON into text with `serde_json::to_string(&v)?`.", None),
+    (r"E0282\b|type annotations needed",
+     "Rust cannot infer the type. Name it: `let v: Vec<Row> = ...collect()?;` or `.collect::<Vec<_>>()`.", None),
+    (r"E0596\b|cannot borrow `?\w+`? as mutable",
+     "The variable must be mutable: declare it `let mut name = ...`, or take `&mut` in the function signature.", None),
+    (r"E0382\b|use of moved value",
+     "The value was moved before this use. Call `.clone()` before the first move, or pass a reference `&value`.", None),
+    (r"E0308\b[^\n]*(?:IntoResponse|StatusCode|Json<)",
+     "axum: every branch of a handler must return the same type. Use `(StatusCode, Json<serde_json::Value>)` in all "
+     "branches, or end each branch with `.into_response()` and return `axum::response::Response`.", None),
+]
+
+
+def rust_hints(err: str, limit: int = 4) -> tuple[list[str], set[str]]:
+    hints, files = [], set()
+    for rx, fix, extra in RUST_HINTS:
+        m = re.search(rx, err or "")
+        if m:
+            hints.append(fix.format(*(m.groups() or ("",))))
+            if extra:
+                files.add(extra)
+        if len(hints) >= limit:
+            break
+    return hints, files
+
+
 def investigate(root: pathlib.Path, err: str, limit: int = 3500) -> dict:
     """Do what a person does with a repeated error and return the facts, the files they live in, and the next step."""
     root = root.resolve()
@@ -1414,6 +1491,10 @@ def investigate(root: pathlib.Path, err: str, limit: int = 3500) -> dict:
         ex = _doc_example(p, n)
         out.append(f"LIBRARY {p.name}:{n} (the function you call):\n{_signature(p, n, before=0, after=8)}"
                    + (f"\nThe library's own example:\n{ex}" if ex else ""))
+    hints, hfiles = rust_hints(err)
+    if hints:
+        out.append("KNOWN FIXES for these Rust errors:\n" + "\n".join(f"- {h}" for h in hints))
+        files |= {f for f in hfiles if (root / f).exists()}
     if not out:
         return {"text": "", "files": [], "targets": []}
     text = ("INVESTIGATION (facts from your code and from the library source):\n\n" + "\n\n".join(out)
@@ -1522,7 +1603,35 @@ def with_diagnosis(err: str, kind: str | None = None) -> str:
     return f"DIAGNOSIS: {kind}. {FAILURE_HINTS[kind]}\n" + (f"{known}\n" if known else "") + f"\n{err}"
 
 
-def validate_plan_tasks(tasks: list[dict], stack_id: str = "generic") -> list[str]:
+# A grep for errors followed by `&& exit 1` fails the verify when there is NO error: grep exits 1 on no match.
+INVERTED_GREP_RX = re.compile(r"grep\s+-\w*q\w*\s+(?:-\w+\s+)*['\"][^'\"]*(?:error|fail|panic)[^'\"]*['\"][^;&|]*&&\s*(?:\{[^}]*)?exit\s+1", re.I)
+
+
+def verify_cmd_faults(vc: str, stack_id: str, task: dict, root: pathlib.Path | None = None) -> list[str]:
+    """Verify commands that fail whatever the code does. Found in dealerline-5, where they cost about a third of
+    all failed attempts."""
+    out = []
+    try:
+        if subprocess.run(["bash", "-n", "-c", vc], capture_output=True, timeout=10).returncode:
+            out.append("verify_cmd is not valid shell (bash -n fails). Write a plain command chain.")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    m = INVERTED_GREP_RX.search(vc)
+    if m and "||" not in vc[m.end():m.end() + 40] and not re.search(r"!\s*grep\s+[^|]*$", vc[:m.start() + 6]):
+        out.append(f"verify_cmd fails when there is no error: `{m.group(0)[:80]}` exits 1 when grep finds nothing. "
+                   "Use the exit code of the tool itself (cargo check && cargo test ...).")
+    if stack_id == "rust" and re.search(r"failures:\s*0", vc):
+        out.append("verify_cmd greps for 'failures: 0', which cargo never prints. Use the exit code of cargo test.")
+    if stack_id == "rust" and root is not None:
+        owned = {str(f).lstrip("./") for f in task.get("files_owned") or []}
+        for name in re.findall(r"--test\s+([\w-]+)", vc):
+            rel = f"tests/{name}.rs"
+            if not (root / rel).exists() and not (root / "tests" / name / "main.rs").exists() and rel not in owned:
+                out.append(f"verify_cmd runs `cargo test --test {name}`, but {rel} does not exist and the task does not own it.")
+    return out
+
+
+def validate_plan_tasks(tasks: list[dict], stack_id: str = "generic", root: pathlib.Path | None = None) -> list[str]:
     """Static checks on the Architect output. Returns human-readable issues to feed back for a retry.
     Generic checks run for every stack. Node-specific checks run only for node stacks."""
     issues = []
@@ -1541,6 +1650,8 @@ def validate_plan_tasks(tasks: list[dict], stack_id: str = "generic") -> list[st
             issues.append(f"{t['id']}: verify_cmd only checks that files or text exist. It must run a test of the behavior.")
         elif runner and not re.search(runner, vc):
             issues.append(f"{t['id']}: verify_cmd must run a test file with the {stack_id} test runner. {TEST_RULE}")
+        if vc:
+            issues += [f"{t['id']}: {x}" for x in verify_cmd_faults(vc, stack_id, t, root)]
         if stack_id == "node" and re.search(r"\.ts\b", vc) and "tsx" not in vc:
             issues.append(f"{t['id']}: verify_cmd requires a .ts file with plain node. Use the .js path only.")
         if stack_id.startswith("node") and "node -e" in vc and re.search(r"\b0x[0-9A-Fa-f]+\s*,\s*[A-Za-z_]\w*\b", vc):
@@ -3470,7 +3581,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 continue
             print(f"\n[forge] >>> Starting {task['id']} (depth={task['depth']}): {task['title']}", flush=True)
             # Pre-flight: a verify_cmd that fails the static checks gets repaired before any worker turn is spent.
-            issues = validate_plan_tasks([task], stack["id"])
+            issues = validate_plan_tasks([task], stack["id"], root)
             if issues and not task.get("verify_repaired"):
                 try:
                     task["verify_cmd"] = repair_verify(root, arch_url, architect_model, task, "; ".join(issues))
@@ -3516,6 +3627,10 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 t_try = awake()
                 passed, last_err = execute_worker_node(root, api_url, worker_model, task, prior_error=last_err,
                                                        dep_context=dependency_context(root, tasks, task), lessons=lessons)
+                slow = SPEED.pop("pending", None)
+                if slow:
+                    log_event(root, "slow_llm", slow)
+                    append_progress(root, f"The model is slow ({slow['tok_s']} tok/s). Busy programs: {'; '.join(slow['busy']) or 'none'}")
                 task["spent_s"] = round(task.get("spent_s", 0) + awake() - t_try)
                 if passed and task.get("must_mkdir") is not None:
                     miss = check_mkdir(root, task["must_mkdir"])
