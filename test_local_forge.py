@@ -4,6 +4,12 @@ import importlib.util, pathlib
 HERE = pathlib.Path(__file__).resolve().parent
 import os as _os0, tempfile as _tf0
 _os0.environ["FORGE_HOME"] = _tf0.mkdtemp()  # tests never touch the real registry or lessons
+# http.server calls socket.getfqdn() before it listens. On GitHub's macOS runners that reverse DNS lookup takes
+# longer than the serve timeouts, so the test servers seem dead. Child pythons of the tests skip the lookup.
+_site = _tf0.mkdtemp()
+open(_os0.path.join(_site, "sitecustomize.py"), "w").write(
+    "import socket\nsocket.getfqdn = lambda name='': name if name and name not in ('0.0.0.0', '::') else 'localhost'\n")
+_os0.environ["PYTHONPATH"] = _os0.pathsep.join(p for p in (_site, _os0.environ.get("PYTHONPATH", "")) if p)
 spec = importlib.util.spec_from_file_location("lf", HERE / "local_forge.py")
 lf = importlib.util.module_from_spec(spec); spec.loader.exec_module(lf)
 import tempfile
