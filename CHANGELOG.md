@@ -2,6 +2,12 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.43] - 2026-12-09
+
+### Fixed
+- On Python 3.12 and later, values split by the shell were not quoted inside f-strings. Python 3.12 splits an f-string into FSTRING_START, MIDDLE and END tokens, and the quoter only read STRING tokens. It now reads both.
+- CI failed on every run. Besides the f-string bug, the test servers on GitHub macOS runners never listened in time: `http.server` does a slow reverse DNS lookup before it listens. The tests now skip that lookup. One failing assert also stopped the whole test file and hid the other failures; each test now reports its own FAIL, and the file exits 1 when any test fails.
+
 ## [0.5.42] - 2026-12-09
 
 ### Fixed
