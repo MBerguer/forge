@@ -1190,6 +1190,19 @@ def test_noop_and_stub_task_guards():
     return only_forge and code and len(stub) == 1 and texts == [True, True, False] and verify == [True, False]
 results.append(("a pass with no code change and a stub task that leaves every stub are caught", _safe(test_noop_and_stub_task_guards)))
 
+
+def test_check_only_tasks():
+    r = pathlib.Path(tempfile.mkdtemp())
+    yes = ["Run all Rust test targets and confirm every test passes (no fake-pass)",
+           "Final verification: no product code answers 501 and all tests pass",
+           "Full acceptance regression: run the full test suite after CLI fix and server wiring"]
+    no = ["Fix HTTP route registration", "Implement missing HTTP API routes", "Review and fix main.rs"]
+    ok = all(lf.check_only(r, {"title": t}) for t in yes) and not any(lf.check_only(r, {"title": t}) for t in no)
+    ok = ok and lf.check_only(r, {"title": "Final verification: no 501", "must_nostub": True})
+    ok = ok and not lf.check_only(r, {"title": "Run the server", "must_serve": True})
+    return ok and not lf.check_only(r, {"title": "Run the build", "build_fix": True})
+results.append(("a task that only re-runs the tests closes without a worker", _safe(test_check_only_tasks)))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

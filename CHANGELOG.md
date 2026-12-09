@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.44] - 2026-12-09
+
+### Changed
+- A task that only re-runs the tests now closes without a worker. The planner and the splits add tasks like "Run all test targets and confirm every test passes" or "Full acceptance regression". The gate and the acceptance suite already run after every task, so these tasks had nothing to build: in dealerline-5 one spent 16 minutes and ended blocked, and four more waited before the real features. A task counts as check-only when its title starts with verify, check, confirm, audit, review, run, validate or regression, has no work verb (fix, implement, add, wire...) before "after", "once" or "when", and has no real-program check left to prove. The run logs `check_only_closed` with the gate result.
+
 ## [0.5.43] - 2026-12-09
 
 ### Fixed

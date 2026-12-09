@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.43"
+__version__ = "0.5.44"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -3032,7 +3032,17 @@ def stub_handlers(root: pathlib.Path) -> list[str]:
 
 
 STUB_TASK_RX = re.compile(r"\bstubs?\b|\b501\b|NOT_IMPLEMENTED|not[ _]implemented", re.I)
-VERIFY_ONLY_RX = re.compile(r"^\s*(final\s+)?(verif|check|confirm|audit|review|run\b|validate)", re.I)
+VERIFY_ONLY_RX = re.compile(r"^\s*(final\s+|full\s+)?(acceptance\s+)?(verif|check|confirm|audit|review|run\b|validate|regression)", re.I)
+WORK_RX = re.compile(r"\b(fix|implement|add|wire|replace|create|write|make|build|refactor|remove|update|change)\b", re.I)
+
+
+def check_only(root: pathlib.Path, task: dict) -> bool:
+    """A task that only runs the tests and confirms they pass. The gate and the acceptance suite already do that
+    after every task, so the worker has nothing to build."""
+    if task.get("build_fix") or not VERIFY_ONLY_RX.search(task["title"]) or WORK_RX.search(re.split(r"\b(?:after|once|when)\b", task["title"])[0]):
+        return False
+    keys = [k for k in ENTRY_KEYS + ("must_route",) if task.get(k)]
+    return not keys or (keys == ["must_nostub"] and not stub_handlers(root))
 
 
 def source_changed(root: pathlib.Path) -> bool:
@@ -3386,6 +3396,14 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                 save_tasks(root, state)
                 continue
 
+            if check_only(root, task):
+                gate_ok, _ = run_gate(root, stack)
+                task["status"], task["check_only"] = "done", True
+                log_event(root, "check_only_closed", {"id": task["id"], "gate_ok": gate_ok})
+                append_progress(root, f"Closed `{task['id']}` without a worker: it only re-runs checks that run after every task.")
+                print(f"[forge] {task['id']} only re-runs the tests; the gate and acceptance do that after every task. Closed.", flush=True)
+                save_tasks(root, state)
+                continue
             print(f"\n[forge] >>> Starting {task['id']} (depth={task['depth']}): {task['title']}", flush=True)
             # Pre-flight: a verify_cmd that fails the static checks gets repaired before any worker turn is spent.
             issues = validate_plan_tasks([task], stack["id"])
