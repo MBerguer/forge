@@ -64,17 +64,18 @@ def replay(project, task, commit, config, attempts, model, api, work):
     t0 = time.time()
     passed, err, tries = False, "", 0
     stack = lf.resolve_stack(wt)
+    base_ok, _ = lf.run_gate(wt, stack)  # a gate already red at the start commit is not the task's to fix
     for tries in range(1, attempts + 1):
         ok, err = lf.execute_worker_node(wt, api, model, t, prior_error=err)
         vrc, vout = sh(lf.localize_cmd(original_verify, wt), wt, timeout=300) if original_verify else (0, "")
         gok, gout = lf.run_gate(wt, stack)
-        passed = vrc == 0 and gok
+        passed = vrc == 0 and (gok or not base_ok)
         if passed:
             break
         err = (err if not ok else "") or (vout if vrc else gout)
     stats = {k: round(lf.LLM_STATS[k] - stats0[k], 1) for k in lf.LLM_STATS}
     sh(f"git worktree remove --force {wt}", project)
-    return {"task": task["id"], "config": config, "passed": passed, "tries": tries,
+    return {"task": task["id"], "config": config, "passed": passed, "tries": tries, "gate_red_at_start": not base_ok,
             "wall_s": round(time.time() - t0), **{f"llm_{k}": v for k, v in stats.items()}}
 
 
