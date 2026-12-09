@@ -2,6 +2,12 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.47]
+
+### Fixed
+- A task that used every remedy but left fewer compile errors than it started with now gets up to 2 more rounds from that code (event `carry_retry`). In the dealerline-5 run a task blocked with 1 error left and its code was lost.
+- A blocked task keeps its carried code. An unblock or a replan starts from it.
+
 ## [0.5.46] - 2026-12-09
 
 ### Added

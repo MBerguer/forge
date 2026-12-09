@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.46"
+__version__ = "0.5.47"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -727,6 +727,7 @@ def git_commit_all(root: pathlib.Path, msg: str) -> bool:
 CHECK_CMDS = {"rust": "cargo check --all-targets --message-format=short", "node-ts": "npx --no-install tsc --noEmit --pretty false"}
 COMPILE_ERR_RX = re.compile(r"^(?:\S+:\d+:\d+: )?error(?:\[E\d+\])?: (?!aborting|could not compile)|\berror TS\d+:", re.M)
 CARRY_MAX_ERRORS = 8
+CARRY_RETRIES = 2  # extra rounds for a task that keeps getting closer to building
 
 
 def compile_errors(root: pathlib.Path, stack_id: str) -> tuple[int | None, str]:
@@ -1777,6 +1778,8 @@ def replan_blocked(root: pathlib.Path, api_url: str, model: str, tasks: list[dic
             continue
         for c in children:
             c["depth"] = task.get("depth", 0)  # a new approach gets the full ladder again
+        if task.get("carry_in"):
+            children[0]["carry_in"] = task.pop("carry_in")
         task["status"] = "split"
         task["replanned"] = True
         idx = tasks.index(task)
@@ -3879,8 +3882,21 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                         continue
                     except Exception as e:
                         print(f"[forge] rewrite failed for {task['id']}: {e}", flush=True)
+                if carry and task.get("carry_retries", 0) < CARRY_RETRIES:
+                    # Every remedy is used, but this attempt left fewer compile errors than the code it started from.
+                    # Progress earns one more round from that code. save_carry needs strictly fewer errors each time.
+                    task["carry_retries"] = task.get("carry_retries", 0) + 1
+                    task["attempts"] = 0
+                    task["status"] = "pending"
+                    task["carry_in"] = carry
+                    log_event(root, "carry_retry", {"id": task["id"], "errors": carry["errors"], "round": task["carry_retries"]})
+                    append_progress(root, f"`{task['id']}` is {carry['errors']} compile error(s) from building: one more round from that code.")
+                    save_tasks(root, state)
+                    continue
                 task["status"] = "blocked"
                 task["last_error"] = last_err[:1500]
+                if carry:  # an unblock or a replan starts from the closest code
+                    task["carry_in"] = carry
                 save_tasks(root, state)
                 log_event(root, "task_blocked", {"id": task["id"], "depth": task["depth"]})
                 append_progress(root, f"BLOCKED `{task['id']}` at depth {task['depth']}.")

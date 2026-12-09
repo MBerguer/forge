@@ -1248,6 +1248,20 @@ def test_verify_faults_rust_hints_and_speed():
     return ok and fired == [False] * 4 + [True, False, False] and fast is None
 results.append(("broken verify commands, Rust fixes by error code and a slow model are reported", _safe(test_verify_faults_rust_hints_and_speed)))
 
+
+def test_blocked_task_keeps_its_carry():
+    orig = lf.split_task_recursively
+    lf.split_task_recursively = lambda *a, **k: [{"id": "T9.1", "depends_on": []}, {"id": "T9.2", "depends_on": []}]
+    try:
+        tasks = [{"id": "T9", "status": "blocked", "depth": 3, "carry_in": {"patch": "p", "errors": 1}}]
+        lf.replan_blocked(pathlib.Path(tempfile.mkdtemp()), "", "", tasks)
+    finally:
+        lf.split_task_recursively = orig
+    src = open(lf.__file__).read()
+    retry_first = src.index('"carry_retry"') < src.index('task["status"] = "blocked"\n')
+    return tasks[1].get("carry_in", {}).get("errors") == 1 and "carry_in" not in tasks[0] and retry_first and lf.CARRY_RETRIES >= 1
+results.append(("a task that blocks close to building retries from that code, and a replan keeps it", _safe(test_blocked_task_keeps_its_carry)))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")
