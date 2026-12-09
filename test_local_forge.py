@@ -1279,6 +1279,18 @@ def test_worker_without_tools_is_replaced():
     return swapped and kept and unknown and "worker_no_tools" in (r / ".forge/events.jsonl").read_text()
 results.append(("a worker model that never calls tools is replaced by the Architect model", _safe(test_worker_without_tools_is_replaced)))
 
+
+def test_build_fix_and_struct_literal_hints():
+    err = ("error[E0063]: missing field `clock` in initializer of `dealerline::server::AppState`\n"
+           "  --> tests/unit_test_dealership.rs:20:5\n   |\nerror[E0063]: missing field `clock` in initializer of `AppState`\n"
+           " --> tests/dealership_list.rs:23:5\n")
+    hints, files = lf.rust_hints(err)
+    ok = len(hints) == 1 and "AppState {" in hints[0] and "`clock`" in hints[0]
+    ok = ok and {"tests/unit_test_dealership.rs", "tests/dealership_list.rs"} <= files
+    src = open(lf.__file__).read()
+    return ok and '[] if task.get("build_fix") else claimed_routes(task)' in src
+results.append(("a build fix skips route checks, and a new struct field points at every literal to update", _safe(test_build_fix_and_struct_literal_hints)))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

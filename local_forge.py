@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.49"
+__version__ = "0.5.50"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -1445,7 +1445,11 @@ RUST_HINTS = [
     (r"E0308\b[^\n]*(?:IntoResponse|StatusCode|Json<)",
      "axum: every branch of a handler must return the same type. Use `(StatusCode, Json<serde_json::Value>)` in all "
      "branches, or end each branch with `.into_response()` and return `axum::response::Response`.", None),
+    (r"E0063\]: missing fields? `(\w+)`[^\n]*in initializer of `(?:\w+::)*(\w+)`",
+     "A struct got a new field `{0}`, and every `{1} {{ ... }}` literal must set it, tests included. "
+     "Find them with `grep -rn '{1} {{' src tests` and add the field in each one.", None),
 ]
+E0063_SITE_RX = re.compile(r"error\[E0063\][^\n]*\n\s*-->\s*([^\s:]+):\d+")
 
 
 def rust_hints(err: str, limit: int = 4) -> tuple[list[str], set[str]]:
@@ -1458,6 +1462,7 @@ def rust_hints(err: str, limit: int = 4) -> tuple[list[str], set[str]]:
                 files.add(extra)
         if len(hints) >= limit:
             break
+    files |= set(E0063_SITE_RX.findall(err or ""))  # each struct literal to fix, often in tests the task does not own
     return hints, files
 
 
@@ -3734,7 +3739,8 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                         print(f"[forge] {task['id']} passed its verify but the server does not listen on $PORT.", flush=True)
                     else:
                         save_gate_fields(root, serves="yes")
-                routes = task.get("must_route") or claimed_routes(task)
+                # A build fix only has to build: the routes its text names belong to the tasks that add them.
+                routes = task.get("must_route") or ([] if task.get("build_fix") else claimed_routes(task))
                 if passed and routes and load_gate(root).get("run_cmd"):
                     miss = unrouted(root, routes)
                     if miss is not None and not miss:

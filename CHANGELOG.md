@@ -2,6 +2,14 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.50]
+
+### Fixed
+- A build fix task no longer fails on route checks. B10 only had to make the build green, but its text named POST /clock/advance, so it was blocked as NOT ROUTED. That route belongs to the task that adds it.
+
+### Added
+- Rust hint for E0063 (missing field in a struct literal): every literal must set the new field, tests included. The files with those literals are given to the task. E3.1.1.2.1.2 blocked three times after adding `clock` to `AppState`, because test files built `AppState` by hand.
+
 ## [0.5.49]
 
 ### Fixed
