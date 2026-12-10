@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.50"
+__version__ = "0.5.51"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -218,7 +218,7 @@ STACKS = {
         "rules": "Rust with Cargo. Verify with `cargo check` for compilation and `cargo test <name>` for behavior. "
                  "Return Result for fallible functions, and never call unwrap() or expect() outside tests. Add a crate only when the task names it.",
         "verify_example": "cargo check && cargo test store::",
-        "gate": [("cargo check", _has("Cargo.toml")), ("cargo test", _has("Cargo.toml"))],
+        "gate": [("cargo check --all-targets --keep-going", _has("Cargo.toml")), ("cargo test", _has("Cargo.toml"))],
         "test_runner": r"cargo (test|nextest)",
         "toolchain": "cargo --version",
     },
@@ -724,7 +724,7 @@ def git_commit_all(root: pathlib.Path, msg: str) -> bool:
 
 
 # Ratchet: a failed task whose code is close to building hands that code to the task that replaces it.
-CHECK_CMDS = {"rust": "cargo check --all-targets --message-format=short", "node-ts": "npx --no-install tsc --noEmit --pretty false"}
+CHECK_CMDS = {"rust": "cargo check --all-targets --keep-going --message-format=short", "node-ts": "npx --no-install tsc --noEmit --pretty false"}
 COMPILE_ERR_RX = re.compile(r"^(?:\S+:\d+:\d+: )?error(?:\[E\d+\])?: (?!aborting|could not compile)|\berror TS\d+:", re.M)
 CARRY_MAX_ERRORS = 8
 CARRY_RETRIES = 2  # extra rounds for a task that keeps getting closer to building

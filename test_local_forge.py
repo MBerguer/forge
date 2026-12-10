@@ -1291,6 +1291,12 @@ def test_build_fix_and_struct_literal_hints():
     return ok and '[] if task.get("build_fix") else claimed_routes(task)' in src
 results.append(("a build fix skips route checks, and a new struct field points at every literal to update", _safe(test_build_fix_and_struct_literal_hints)))
 
+
+def test_rust_error_count_is_complete():
+    # cargo stops at the first target that fails, so without --keep-going the count depends on build order
+    return "--keep-going" in lf.CHECK_CMDS["rust"]
+results.append(("the Rust compile error count checks every target", _safe(test_rust_error_count_is_complete)))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

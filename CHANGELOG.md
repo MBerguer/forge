@@ -2,6 +2,12 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.51]
+
+### Fixed
+- The ratchet counted compile errors with `cargo check`, which stops at the first target that fails. The same code gave 1 error at save and 4 after apply, so carries were judged closer than they were. The count now uses `--keep-going` and checks every target.
+- The Rust gate runs `cargo check --all-targets --keep-going` first, so a worker sees every broken target at once, tests included.
+
 ## [0.5.50]
 
 ### Fixed
