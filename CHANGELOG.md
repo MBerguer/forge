@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.56]
+
+### Added
+- When a gate test fails on a timeout, the failure says why: the local model slows the machine, so tests that wait 1-5 s fail at random. It asks to raise the waits and give each test its own data dir. In dealerline-5 a health test with a 1 s request timeout failed every task gate for an hour while the model was busy.
+
 ## [0.5.55]
 
 ### Fixed

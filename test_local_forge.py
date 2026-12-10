@@ -1354,6 +1354,16 @@ def test_gate_env_only_failure_makes_no_build_fix():
     return none and closed and fix is not None and "gate_env_only" in (r / ".forge/events.jsonl").read_text()
 results.append(("a gate that fails only in the project folder makes no build fix", _safe(test_gate_env_only_failure_makes_no_build_fix)))
 
+
+def test_gate_timeout_note():
+    r = pathlib.Path(tempfile.mkdtemp()); (r / ".forge").mkdir()
+    st = {"id": "x", "gate": [("echo \"thread 'h' panicked at tests/a.rs:65:17:\ntimeout waiting for /health response\"; false #test", lambda _r: True)]}
+    ok, out = lf.run_gate(r, st)
+    st2 = {"id": "x", "gate": [("echo 'assertion failed'; false #test", lambda _r: True)]}
+    _, out2 = lf.run_gate(r, st2)
+    return not ok and "Raise that test's waits" in out and "Raise" not in out2
+results.append(("a gate test that fails on a timeout says to raise the waits", _safe(test_gate_timeout_note)))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

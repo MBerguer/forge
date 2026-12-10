@@ -35,7 +35,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.55"
+__version__ = "0.5.56"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -517,6 +517,10 @@ def grep_misses(vc: str, root: pathlib.Path, limit: int = 3) -> str:
             "exactly:\n" + "\n".join(out))
 
 
+TEST_TIMEOUT_RX = re.compile(r"panicked at[^\n]*\n[^\n]*(?:timeout|timed out|did not return)|TimeoutError|timed out after|Timeout -", re.I)
+TIMEOUT_NOTE = ("\n[forge] A test failed on a timeout. The local model runs on this machine and slows everything "
+                "while it answers, so a test that waits 1-5 s fails at random. Raise that test's waits to at least "
+                "10 s per request and 30 s in total, and give each test its own data dir. The product code may be fine.")
 GATE_TEST_RX = re.compile(r"\btest\b|pytest|jest|vitest")
 
 
@@ -541,7 +545,8 @@ def run_gate(root: pathlib.Path, stack: dict, include_smoke: bool = False) -> tu
                 rc, out, err = rc2, out2, err2
                 combined = (out or "") + (err or "")
         if rc != 0:
-            return False, f"$ {cmd}\n" + combined[-1500:]
+            note = TIMEOUT_NOTE if GATE_TEST_RX.search(cmd) and TEST_TIMEOUT_RX.search(combined) else ""
+            return False, f"$ {cmd}\n" + combined[-1500:] + note
         fake = find_fake_pass(combined)
         if fake:
             return False, f"$ {cmd}\nexit 0, but the output shows a check that did not really run: '{fake}'\n" + combined[-800:]
