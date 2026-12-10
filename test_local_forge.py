@@ -1408,6 +1408,11 @@ def test_duplicate_blocked_task_is_superseded():
     (r / "src/x.rs").write_text("fn a() {}\n")
     assert lf.grep_misses("cargo check > o.out; grep -qi 'error' o.out && { echo bad; exit 1; }; grep -q 'fn zed' src/x.rs", r).count("verify needs") == 1
     assert lf.grep_misses("if grep -q 'panic' src/x.rs; then exit 1; fi", r) == ""
+    for e, w in [("error: comparison operators cannot be chained", "collect::<"),
+                 ("error[E0599]: the method `into_iter` exists for struct `Rows<'_>`, but its trait bounds", "query_map"),
+                 ("error: expected item after doc comment", "`//`")]:
+        h, _ = lf.rust_hints(e)
+        assert h and w in h[0], (e, h)
     assert lf.verify_timeout("cargo check && cargo test --all-targets") == 360 and lf.verify_timeout("grep -q x f") == 120
     orig = lf.compile_errors
     lf.compile_errors = lambda root, sid: (1, "src/server.rs:9:5: error[E0425]: cannot find value `x` in this scope\nwarning: unused")

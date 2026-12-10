@@ -2,6 +2,12 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.64]
+
+### Added
+- Rust hints for chained comparison operators (a missing `::` before generic arguments), for iterating rusqlite `Rows`, and for a doc comment with no item under it.
+- When the project gate fails, the run log and the `gate_failed` event now show the gate's error lines.
+
 ## [0.5.63]
 
 ### Fixed

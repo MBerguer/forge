@@ -35,7 +35,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.63"
+__version__ = "0.5.64"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -1639,6 +1639,13 @@ RUST_HINTS = [
      "`{0}` is private. Add `pub` to `fn {0}` in the file that defines it.", None),
     (r"Router<\w+>: [^\n]*Service<IncomingStream",
      "axum: `serve` takes a router with its state already set. Call `.with_state(state)` on the router and pass that to `axum::serve`.", None),
+    (r"comparison operators cannot be chained",
+     "In an expression Rust needs `::` before generic arguments: `.collect::<Vec<_>>()`, `.parse::<i64>()`, `Vec::<T>::new()`.", None),
+    (r"method `into_iter` exists for struct `Rows",
+     "rusqlite: `stmt.query(...)` returns `Rows`, which is no iterator. Use `stmt.query_map(params, |r| ...)?"
+     ".collect::<Result<Vec<_>, _>>()?`, or loop with `while let Some(row) = rows.next()? {{ ... }}`.", None),
+    (r"expected item after doc comment",
+     "A `///` doc comment must sit right above a fn, struct or other item. Delete it or turn it into a `//` comment.", None),
     (r"unclosed delimiter|unexpected closing delimiter",
      "A brace is missing or extra. Write the whole file again with write_file and check that every `{{` has its `}}`.", None),
     (r"E0063\]: missing fields? `(\w+)`[^\n]*in initializer of `(?:\w+::)*(\w+)`",
@@ -4024,8 +4031,10 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                             task["files_owned"] = sorted(set(task.get("files_owned") or []) | parents)
                         if gate_out.startswith("IN-MEMORY STORE"):
                             task["files_owned"] = sorted(set(task.get("files_owned") or []) | set(store_files(root)))
-                        log_event(root, "gate_failed", {"id": task["id"], "stack": stack["id"]})
-                        print(f"[forge] {task['id']} passed its verify but the project gate failed.", flush=True)
+                        key = [l.strip() for l in gate_out.splitlines()
+                               if re.search(r"error|FAILED|panicked|failed|\bfail\b", l)][:4]
+                        log_event(root, "gate_failed", {"id": task["id"], "stack": stack["id"], "why": key[:2]})
+                        print(f"[forge] {task['id']} passed its verify but the project gate failed:\n  " + "\n  ".join(key), flush=True)
                 task_ar = None
                 if passed and fq.acceptance_files(root):
                     task_ar, acc_err = acceptance_verdict(root, task, state)
