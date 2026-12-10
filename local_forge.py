@@ -21,6 +21,7 @@ import json
 import os
 import pathlib
 import re
+import signal
 import shlex
 import shutil
 import socket
@@ -34,7 +35,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.53"
+__version__ = "0.5.54"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -829,6 +830,42 @@ def apply_carry(root: pathlib.Path, task: dict, stack_id: str) -> str:
         errs = "\n".join(l for l in out.splitlines() if COMPILE_ERR_RX.search(l))[:2500]
         return head + f"The build has {n} compile error(s) left. Fix these first:\n{errs}"
     return head + "It compiles. Make the verify pass."
+
+
+STRAY_BIN_RX = re.compile(r"(?:^|[\s/])(?:target/(?:debug|release)|dist|build)/[\w.-]+")
+
+
+def reap_strays(root: pathlib.Path, min_age_s: int = 600) -> list[int]:
+    """Kill programs this project built and left running: a test that spawns its server and panics never kills
+    it. dealerline-5 had 40 `dealerline serve` processes, some 6 days old. Only processes whose working dir is
+    the project and whose program lives in its build output, older than min_age_s, so a live test keeps its own."""
+    rc, out, _ = run_sh("lsof -nP -d cwd -Fpn 2>/dev/null", root, timeout=30)
+    if rc not in (0, 1) or not out:
+        return []
+    base, pid, mine = str(root.resolve()), None, set()
+    for line in out.splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:])
+        elif line.startswith("n") and pid and (line[1:] == base or line[1:].startswith(base + "/")):
+            mine.add(pid)
+    killed = []
+    for pid in sorted(mine - {os.getpid(), os.getppid()}):
+        _, info, _ = run_sh(f"ps -o etime=,command= -p {pid}", root)
+        m = re.match(r"\s*(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)\s+(.*)", info or "")
+        if not m or not STRAY_BIN_RX.search(m.group(5)) or "local_forge" in m.group(5):
+            continue
+        age = int(m.group(1) or 0) * 86400 + int(m.group(2) or 0) * 3600 + int(m.group(3)) * 60 + int(m.group(4))
+        if age < min_age_s:
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+            killed.append(pid)
+        except OSError:
+            pass
+    if killed:
+        log_event(root, "strays_reaped", {"pids": killed[:20], "count": len(killed)})
+        print(f"[forge] stopped {len(killed)} program(s) of this project left running by earlier tests", flush=True)
+    return killed
 
 
 def git_rollback_working_tree(root: pathlib.Path):
@@ -3571,6 +3608,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
             print(f"[forge] Recovered nodes to pending: {', '.join(recovered)}", flush=True)
 
         worker_model, api_url = pick_worker(root, api_url, worker_model, architect_model, arch_url)
+        reap_strays(root)
         untracked = ensure_ignores(root, stack["id"])
         if untracked:
             log_event(root, "build_output_untracked", {"dirs": untracked})

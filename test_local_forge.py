@@ -1318,6 +1318,25 @@ def test_grep_misses_named():
             and "unwrap" not in msg and lf.grep_misses("cargo test", r) == "")
 results.append(("a verify text check that finds nothing is named, with the closest lines", _safe(test_grep_misses_named)))
 
+
+def test_reap_strays():
+    r = pathlib.Path(tempfile.mkdtemp()).resolve(); (r / "target/debug").mkdir(parents=True); (r / ".forge").mkdir()
+    exe = r / "target/debug/srv"; exe.write_text("#!/bin/sh\nsleep 30\n"); exe.chmod(0o755)
+    other = pathlib.Path(tempfile.mkdtemp()).resolve()
+    p1 = subprocess.Popen([str(exe)], cwd=r)
+    p2 = subprocess.Popen(["sleep", "30"], cwd=r)          # not a build output program: kept
+    p3 = subprocess.Popen([str(exe)], cwd=other)          # another project: kept
+    import time as _t; _t.sleep(1.2)
+    try:
+        young = lf.reap_strays(r) == []                   # younger than 10 min: a live test keeps it
+        killed = lf.reap_strays(r, min_age_s=0)
+        _t.sleep(0.3)
+        return young and killed == [p1.pid] and p1.poll() is not None and p2.poll() is None and p3.poll() is None
+    finally:
+        for p in (p1, p2, p3):
+            p.kill()
+results.append(("programs a project built and left running are stopped, others are kept", _safe(test_reap_strays)))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

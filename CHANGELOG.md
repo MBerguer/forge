@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.54]
+
+### Added
+- At start, forge stops programs of the project that earlier tests left running (event `strays_reaped`). Only processes whose working dir is the project, whose program is in its build output, and that are older than 10 minutes. dealerline-5 had 40 `dealerline serve` processes, some 6 days old: a test that spawns the server and panics never kills it.
+
 ## [0.5.53]
 
 ### Fixed
