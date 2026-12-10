@@ -2,6 +2,12 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.57]
+
+### Added
+- A blocked task is dropped when another open task claims all of its routes. Its dependents now wait for that task. Before, two tasks built the same route and broke each other's code.
+- Rust hints for axum 0.7 and 0.8: start the server with `axum::serve` because `axum::Server` is gone, write path parameters as `{id}`, and compare the status and the JSON body apart in tests.
+
 ## [0.5.56]
 
 ### Added

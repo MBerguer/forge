@@ -35,7 +35,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.56"
+__version__ = "0.5.57"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -1563,6 +1563,14 @@ RUST_HINTS = [
     (r"E0308\b[^\n]*(?:IntoResponse|StatusCode|Json<)",
      "axum: every branch of a handler must return the same type. Use `(StatusCode, Json<serde_json::Value>)` in all "
      "branches, or end each branch with `.into_response()` and return `axum::response::Response`.", None),
+    (r"could not find `Server` in `axum`|axum::Server\b",
+     "axum 0.7 and later have no `axum::Server`. Start the server with "
+     "`let listener = tokio::net::TcpListener::bind(addr).await?; axum::serve(listener, app).await?;`.", None),
+    (r"Path segments must not start with `:`|Path parameters must use braces|Captures? must be",
+     "axum 0.8 writes path parameters in braces: `.route(\"/leads/{{id}}/status\", ...)`. Change every `/:id` to `/{{id}}`.", None),
+    (r"can't compare `[^`]*Value` with `[^`]*StatusCode`|can't compare `[^`]*StatusCode` with `[^`]*Value`",
+     "Compare the status and the body apart: `assert_eq!(resp.status(), StatusCode::OK);` then read the body "
+     "as JSON with `let v: serde_json::Value = resp.json().await?;` and check its fields.", None),
     (r"E0063\]: missing fields? `(\w+)`[^\n]*in initializer of `(?:\w+::)*(\w+)`",
      "A struct got a new field `{0}`, and every `{1} {{ ... }}` literal must set it, tests included. "
      "Find them with `grep -rn '{1} {{' src tests` and add the field in each one.", None),
@@ -1921,6 +1929,15 @@ def replan_blocked(root: pathlib.Path, api_url: str, model: str, tasks: list[dic
     """Every remedy failed on these nodes. The Architect plans a different approach for each, in place."""
     done = []
     for task in [t for t in tasks if t.get("status") == "blocked"]:
+        dup = duplicate_of(task, tasks)
+        if dup:  # another open task builds the same routes: drop this one, do not plan a second copy
+            task["status"] = "split"
+            task["superseded_by"] = dup["id"]
+            rewire_dependencies(tasks, task["id"], dup["id"])
+            dup["depends_on"] = [d for d in dup.get("depends_on") or [] if d != dup["id"]]
+            log_event(root, "task_superseded", {"id": task["id"], "by": dup["id"], "routes": claimed_routes(task)})
+            done.append(task["id"])
+            continue
         err = (f"REPLAN: this task failed every remedy (repair, split and rewrite). Take a different approach. "
                f"Do not reuse the same verify_cmd.\n\n{task.get('last_error', '')}")
         try:
@@ -1941,6 +1958,17 @@ def replan_blocked(root: pathlib.Path, api_url: str, model: str, tasks: list[dic
         rewire_dependencies(tasks, task["id"], children[-1]["id"])
         done.append(task["id"])
     return done
+
+
+def duplicate_of(task: dict, tasks: list[dict]) -> dict | None:
+    """An open task that claims every route this task claims. Two tasks building one route fight over the same code."""
+    mine = set(claimed_routes(task))
+    if not mine:
+        return None
+    for t in tasks:
+        if t is not task and t.get("status") in ("pending", "in_progress") and mine <= set(claimed_routes(t)):
+            return t
+    return None
 
 
 def rewire_dependencies(tasks: list[dict], parent_id: str, last_child_id: str):

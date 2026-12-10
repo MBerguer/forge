@@ -1364,6 +1364,26 @@ def test_gate_timeout_note():
     return not ok and "Raise that test's waits" in out and "Raise" not in out2
 results.append(("a gate test that fails on a timeout says to raise the waits", _safe(test_gate_timeout_note)))
 
+def test_duplicate_blocked_task_is_superseded():
+    root = pathlib.Path(tempfile.mkdtemp())
+    (root / ".forge").mkdir()
+    tasks = [
+        {"id": "R1", "status": "blocked", "title": "Register POST /clock/advance route", "description": ""},
+        {"id": "R2", "status": "pending", "title": "Test it", "description": "", "depends_on": ["R1"]},
+        {"id": "E3", "status": "pending", "title": "Register POST /clock/advance route in main.rs", "description": "", "depends_on": ["R1"]},
+    ]
+    out = lf.replan_blocked(root, "http://x", "m", tasks)
+    assert out == ["R1"], out
+    assert tasks[0]["status"] == "split" and tasks[0]["superseded_by"] == "E3"
+    assert tasks[1]["depends_on"] == ["E3"], tasks[1]
+    assert tasks[2]["depends_on"] == [], tasks[2]
+    h, _ = lf.rust_hints("error[E0433]: failed to resolve: could not find `Server` in `axum`")
+    assert h and "axum::serve" in h[0], h
+    h, _ = lf.rust_hints("Path segments must not start with `:`. For capture groups, use `{capture}`.")
+    assert h and "{id}" in h[0], h
+    return True
+results.append(("a blocked task another open task duplicates is dropped; axum 0.8 hints", _safe(test_duplicate_blocked_task_is_superseded)))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")
