@@ -35,7 +35,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.60"
+__version__ = "0.5.61"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -409,7 +409,9 @@ def _top_level_split(cmd: str, sep: str = ";") -> list[str]:
 def keep_exit_code(cmd: str) -> str:
     """`go test ./...; rm -rf "$DIR"` exits with rm's code, so it passes whatever the tests did.
     Keep the check's exit code through trailing cleanup, and drop a trailing `|| true`."""
-    c = re.sub(r"\s*\|\|\s*(true|:)\s*$", "", (cmd or "").strip())
+    c = (cmd or "").strip()
+    if not re.search(r"&&\s*[{(][^{}()]*\bexit\s+[1-9][^{}()]*[})]\s*\|\|\s*(true|:)\s*$", c):
+        c = re.sub(r"\s*\|\|\s*(true|:)\s*$", "", c)  # `grep -q FAILED && { exit 1; } || true` is a negative check: keep it
     parts = [x for x in _top_level_split(c) if x.strip()]
     if len(parts) < 2:
         return c
@@ -446,7 +448,38 @@ def localize_cmd(cmd: str, root: pathlib.Path) -> str:
             break
         out = new
     out = re.sub(r"^\s*(&&|;|\|\|)\s*", "", out)
-    return keep_exit_code(drop_output_trims(out or (cmd or "")))
+    return route_grep_file(loud_test_grep(keep_exit_code(drop_output_trims(out or (cmd or "")))), root)
+
+
+TEST_GREP_Q = re.compile(r"(\b(?:cargo (?:test|nextest)|go test|pytest|npm test|node --test)\b(?:>&|&>|[^|;&])*\|\s*grep\s+)-q(\w*)\s")
+
+
+def loud_test_grep(cmd: str) -> str:
+    """`cargo test | grep -q 'test result'` hides the output the forge reads, so every pass looks fake, and it passes
+    on `test result: FAILED`. Show the grep's lines and keep the test's exit code with pipefail."""
+    if not TEST_GREP_Q.search(cmd or ""):
+        return cmd
+    out = TEST_GREP_Q.sub(lambda m: m.group(1) + (f"-{m.group(2)} " if m.group(2) else ""), cmd)
+    return out if "pipefail" in out else "set -o pipefail; " + out
+
+
+ROUTE_GREP = re.compile(r"(\bgrep\s+-q\w*\s+(?:'[^']*route[^']*'|\"[^\"]*route[^\"]*\")\s+)([\w./\-]+)")
+
+
+def route_grep_file(cmd: str, root: pathlib.Path) -> str:
+    """A check that greps for a route in a file with no router fails whatever the code does. Grep the router file."""
+    if not ROUTE_GREP.search(cmd or ""):
+        return cmd
+    rb = None
+
+    def fix(m):
+        nonlocal rb
+        f = pathlib.Path(root) / m.group(2)
+        if f.is_file() and ROUTER_MARK.search(f.read_text(encoding="utf-8", errors="ignore")):
+            return m.group(0)
+        rb = rb or router_block(pathlib.Path(root))
+        return m.group(1) + rb[0] if rb and rb[0] != m.group(2) else m.group(0)
+    return ROUTE_GREP.sub(fix, cmd)
 
 
 OUTPUT_TRIM = re.compile(r"\s*\|\s*(?:tail|head)(?:\s+-[nc])?\s+[-+]?\d+\b")

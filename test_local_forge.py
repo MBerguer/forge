@@ -1398,6 +1398,13 @@ def test_duplicate_blocked_task_is_superseded():
     (r / "src/server.rs").write_text("\n" * 600 + "pub fn app() -> Router {\n    Router::new()\n        .route(\"/staff\", get(list_staff))\n        .route(\"/calls\", post(c))\n}\n")
     rb = lf.router_block(r)
     assert rb and rb[0] == "src/server.rs" and rb[1] == 600 and ".route(\"/staff\"" in rb[2], rb
+    c = lf.localize_cmd("cargo check && cargo test --all-targets 2>&1 | grep -qi '^test result:' && echo OK", r)
+    assert c.startswith("set -o pipefail; ") and "grep -i '^test result:'" in c, c
+    c = lf.localize_cmd("cargo check && grep -q 'route.*\"/sms\"' src/main.rs && grep -q 'handle_sms' src/server.rs", r)
+    assert "'route.*\"/sms\"' src/server.rs" in c and "'handle_sms' src/server.rs" in c, c
+    neg = "pytest 2>&1 | tee o.txt && grep -q 'FAILED' o.txt && { echo bad; exit 1; } || true"
+    assert lf.keep_exit_code(neg) == neg, lf.keep_exit_code(neg)
+    assert lf.keep_exit_code("go test ./... || true") == "go test ./..."
     return True
 results.append(("a blocked task another open task duplicates is dropped; axum 0.8 hints", _safe(test_duplicate_blocked_task_is_superseded)))
 

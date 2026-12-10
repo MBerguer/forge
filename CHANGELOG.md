@@ -2,6 +2,13 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.61]
+
+### Fixed
+- A verify that pipes a test run into `grep -q` now shows the grep's lines and keeps the test's exit code with `set -o pipefail`. Before, the forge saw no test output and called every pass fake, and the check passed on `test result: FAILED`.
+- A verify that greps for a route in a file with no router now greps the file where the routes are registered.
+- A negative check such as `grep -q FAILED out && { exit 1; } || true` keeps its `|| true`. Before, the forge dropped it, so the check failed exactly when the tests passed.
+
 ## [0.5.60]
 
 ### Added
