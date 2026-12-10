@@ -1393,6 +1393,11 @@ def test_duplicate_blocked_task_is_superseded():
     h = {"id": "H", "status": "in_progress", "title": "Add clock_advance handler", "description": "Handler for POST /clock/advance."}
     reg = {"id": "G", "status": "pending", "title": "Register POST /clock/advance route", "description": ""}
     assert lf.route_duty(h, [h, reg]) == [] and lf.route_duty(h, [h]) == ["POST /clock/advance"]
+    r = pathlib.Path(tempfile.mkdtemp()); (r / "src").mkdir()
+    (r / "src/main.rs").write_text("fn main() { dealer::server::run(); }\n")
+    (r / "src/server.rs").write_text("\n" * 600 + "pub fn app() -> Router {\n    Router::new()\n        .route(\"/staff\", get(list_staff))\n        .route(\"/calls\", post(c))\n}\n")
+    rb = lf.router_block(r)
+    assert rb and rb[0] == "src/server.rs" and rb[1] == 600 and ".route(\"/staff\"" in rb[2], rb
     return True
 results.append(("a blocked task another open task duplicates is dropped; axum 0.8 hints", _safe(test_duplicate_blocked_task_is_superseded)))
 

@@ -35,7 +35,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.59"
+__version__ = "0.5.60"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -2635,6 +2635,12 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
         f"## Shared Contract (.forge/CONTRACT.md)\n{contract[:5000]}",
         f"## Current Project Files\n" + ("\n".join(files[:60]) or "(empty)"),
     ]
+    rb = router_block(root) if claimed_routes(task) else None
+    if rb:
+        task["files_owned"] = sorted(set(task.get("files_owned") or []) | {rb[0]})
+        user_parts.append(f"## Where Routes Are Registered\nThe router is in {rb[0]} at line {rb[1]}:\n```\n{rb[2]}\n```\n"
+                          f"Add each new `.route(...)` to this chain in {rb[0]} and keep every route that is there. "
+                          "Do not build a second router in another file, even when the task text names one.")
     if existing_snippets:
         user_parts.append("## Existing Owned Files\n" + "\n\n".join(existing_snippets))
     if dep_context:
@@ -3261,6 +3267,20 @@ def route_duty(task: dict, tasks: list[dict]) -> list[str]:
     others = {r for t in tasks if t is not task and t.get("status") in ("pending", "in_progress")
               for r in claimed_routes({"title": t.get("title", "")})}
     return [r for r in claimed_routes(task) if r not in others]
+
+
+def router_block(root: pathlib.Path, span: int = 24) -> tuple[str, int, str] | None:
+    """The file and lines where most routes are registered: the place a new route goes."""
+    best = None
+    for f, rel in _source_files(root):
+        if re.search(r"(^|/)tests?(/|_)|_test\.|\.test\.", str(rel)):
+            continue
+        lines = f.read_text(encoding="utf-8", errors="ignore").splitlines()
+        hits = [i for i, l in enumerate(lines) if ROUTER_MARK.search(l)]
+        if hits and (best is None or len(hits) > best[0]):
+            start = max(0, hits[0] - 2)
+            best = (len(hits), str(rel), start + 1, "\n".join(lines[start:min(len(lines), hits[-1] + 4, start + span)]))
+    return best[1:] if best else None
 
 
 def router_files(root: pathlib.Path) -> list[str]:

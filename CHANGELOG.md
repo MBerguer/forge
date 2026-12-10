@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.60]
+
+### Added
+- A task that adds a route sees where the routes are registered: the file, the line and the router chain. It owns that file, and it is told to add its route there and keep the others. Before, the worker saw only the first 4000 characters of each file, so it missed a router at line 599. The plan text named main.rs, so the worker built a second router there and lost existing routes.
+
 ## [0.5.59]
 
 ### Fixed
