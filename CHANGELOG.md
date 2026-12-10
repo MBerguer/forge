@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.62]
+
+### Fixed
+- When a verify fails and its output names no compile error, the forge runs the stack's own check and shows the worker the compiler's error lines. Before, a verify that saved cargo's output in a variable printed only "Compilation failed", and the worker tried 9 times without seeing the error.
+
 ## [0.5.61]
 
 ### Fixed

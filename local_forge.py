@@ -35,7 +35,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.61"
+__version__ = "0.5.62"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -855,6 +855,21 @@ def compile_errors(root: pathlib.Path, stack_id: str) -> tuple[int | None, str]:
     if rc == 0:
         return 0, text
     return len(COMPILE_ERR_RX.findall(text)) or None, text
+
+
+def hidden_compile_errors(root: pathlib.Path, output: str, limit: int = 2500) -> str:
+    """A verify that prints only "Compilation failed" hides the compiler. When its output names no compile error,
+    run the stack's own check and return the error lines it prints."""
+    if COMPILE_ERR_RX.search(output or ""):
+        return ""
+    try:
+        n, text = compile_errors(root, resolve_stack(root)["id"])
+    except Exception:
+        return ""
+    if not n:
+        return ""
+    lines = [l for l in text.splitlines() if COMPILE_ERR_RX.search(l)]
+    return ("[forge] your verify hid the compiler output. The compiler reports:\n" + "\n".join(lines))[:limit]
 
 
 def save_carry(root: pathlib.Path, task: dict, stack_id: str) -> dict | None:
@@ -2749,6 +2764,9 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
             if vrc == 0 and not find_fake_pass(vcomb) and not (not task.get("build_fix") and no_tests_ran(vcomb, task["verify_cmd"])):
                 print(f"  [worker:{task['id']}] verify passed after turn {turn}, stopping early", flush=True)
                 break
+            hidden = hidden_compile_errors(root, vcomb)
+            if hidden:
+                vcomb += "\n" + hidden
             tail = "\n".join(vcomb.splitlines()[-25:])
             note = f"[forge] verify_cmd after your edits: FAIL (exit={vrc})\n```\n{tail}\n```\nFix the cause and write the files again."
             gm = grep_misses(task["verify_cmd"], root)
@@ -2789,6 +2807,9 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
         gm = grep_misses(task["verify_cmd"], root)
         if gm:
             combined += "\n\n" + gm
+        hidden = hidden_compile_errors(root, combined)
+        if hidden:
+            combined += "\n\n" + hidden
     return passed, combined
 
 
