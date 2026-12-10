@@ -21,6 +21,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -33,7 +34,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.51"
+__version__ = "0.5.53"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -484,6 +485,40 @@ def load_smoke_cmd(root: pathlib.Path) -> str:
         return ""
 
 
+GREP_Q_RX = re.compile(r"(!\s*)?\bgrep\s+(-[A-Za-z]*q[A-Za-z]*)\s+(?:-e\s+)?(?:'([^']+)'|\"([^\"]+)\")\s+([\w./-]+)")
+
+
+def grep_misses(vc: str, root: pathlib.Path, limit: int = 3) -> str:
+    """The verify passed its build but a `grep -q PATTERN FILE` found nothing. The output never says which one,
+    so the worker cannot tell. Name each missing pattern and show the closest lines in that file."""
+    out = []
+    for m in GREP_Q_RX.finditer(vc or ""):
+        neg, flags, pat, file = m.group(1), m.group(2), m.group(3) or m.group(4), m.group(5)
+        f = root / file
+        if neg or not f.is_file():
+            continue
+        ext = "E" if "E" in flags else ""
+        icase = "i" if "i" in flags else ""
+        rc, _, _ = run_sh(f"grep -q{ext}{icase} -- {shlex.quote(pat)} {shlex.quote(file)}", root)
+        if rc == 0:
+            continue
+        words = sorted(re.findall(r"[A-Za-z_]\w{3,}", pat), key=len, reverse=True)
+        near = ""
+        if words:
+            _, near, _ = run_sh(f"grep -n -- {shlex.quote(words[0])} {shlex.quote(file)} | head -4", root)
+        out.append(f"- verify needs `{pat}` in {file}, and it is not there."
+                   + (f" Closest lines:\n{near.strip()}" if near.strip() else f" `{words[0] if words else pat}` does not appear in it."))
+        if len(out) >= limit:
+            break
+    if not out:
+        return ""
+    return ("[forge] The build is fine. These text checks of verify_cmd fail. Write the code so each pattern matches "
+            "exactly:\n" + "\n".join(out))
+
+
+GATE_TEST_RX = re.compile(r"\btest\b|pytest|jest|vitest")
+
+
 def run_gate(root: pathlib.Path, stack: dict, include_smoke: bool = False) -> tuple[bool, str]:
     """Project-wide check. Runs after every passing node (stack gate only) and once at acceptance (stack gate + smoke)."""
     commands = [(cmd, cond) for cmd, cond in stack["gate"]]
@@ -495,6 +530,15 @@ def run_gate(root: pathlib.Path, stack: dict, include_smoke: bool = False) -> tu
             continue
         rc, out, err = run_sh(cmd, root, timeout=600)
         combined = (out or "") + (err or "")
+        if rc != 0 and GATE_TEST_RX.search(cmd):
+            # A test that fails once and passes on the same code is flaky (a timeout under load, a port in use).
+            # It must not start a build fix: the code is fine, and the fix task would chase a failure it cannot see.
+            rc2, out2, err2 = run_sh(cmd, root, timeout=600)
+            if rc2 == 0:
+                log_event(root, "flaky_gate", {"cmd": cmd[:120], "first": combined[-300:]})
+                print(f"[forge] `{cmd}` failed once and passed on a rerun: a flaky test, the gate counts it as passed", flush=True)
+                rc, out, err = rc2, out2, err2
+                combined = (out or "") + (err or "")
         if rc != 0:
             return False, f"$ {cmd}\n" + combined[-1500:]
         fake = find_fake_pass(combined)
@@ -2557,6 +2601,9 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
                 break
             tail = "\n".join(vcomb.splitlines()[-25:])
             note = f"[forge] verify_cmd after your edits: FAIL (exit={vrc})\n```\n{tail}\n```\nFix the cause and write the files again."
+            gm = grep_misses(task["verify_cmd"], root)
+            if gm:
+                note += "\n\n" + gm
             inv = investigate(root, vcomb, limit=2500)
             if not inv["text"]:
                 inv = investigate_runtime(root, task, probe=False)
@@ -2589,6 +2636,9 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
         # Surface the real error in the run log so failures can be diagnosed without re-running by hand.
         tail = "\n".join(combined.splitlines()[-6:])
         print(f"  [verify:{task['id']}] last output:\n{tail}", flush=True)
+        gm = grep_misses(task["verify_cmd"], root)
+        if gm:
+            combined += "\n\n" + gm
     return passed, combined
 
 

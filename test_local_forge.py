@@ -1297,6 +1297,27 @@ def test_rust_error_count_is_complete():
     return "--keep-going" in lf.CHECK_CMDS["rust"]
 results.append(("the Rust compile error count checks every target", _safe(test_rust_error_count_is_complete)))
 
+
+def test_flaky_gate_test_reruns():
+    r = pathlib.Path(tempfile.mkdtemp()); (r / ".forge").mkdir()
+    flaky = {"id": "x", "gate": [("test -f once || { touch once; exit 1; }", lambda _r: True)]}
+    ok1, _ = lf.run_gate(r, flaky)
+    broken = {"id": "x", "gate": [("test -f never", lambda _r: True)]}
+    ok2, out2 = lf.run_gate(r, broken)
+    return ok1 and not ok2 and "flaky_gate" in (r / ".forge/events.jsonl").read_text()
+results.append(("a gate test that fails once and passes on a rerun is flaky and does not break the build", _safe(test_flaky_gate_test_reruns)))
+
+
+def test_grep_misses_named():
+    r = pathlib.Path(tempfile.mkdtemp()); (r / "src").mkdir()
+    (r / "src/server.rs").write_text("use std::sync::Arc;\npub struct AppState {\n    pub sim_clock: Arc<Mutex<SimClockAtomic>>,\n}\n")
+    vc = ("cargo check 2>&1; test $? -eq 0 && grep -q 'sim_clock.*Arc<std::sync::Mutex<crate::clock::SimClockAtomic>>' src/server.rs "
+          "&& grep -q 'use std::sync' src/server.rs && ! grep -q 'unwrap' src/server.rs")
+    msg = lf.grep_misses(vc, r)
+    return ("SimClockAtomic" in msg and "3:    pub sim_clock" in msg and "use std::sync" not in msg
+            and "unwrap" not in msg and lf.grep_misses("cargo test", r) == "")
+results.append(("a verify text check that finds nothing is named, with the closest lines", _safe(test_grep_misses_named)))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

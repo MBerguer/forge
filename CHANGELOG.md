@@ -2,6 +2,14 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.53]
+
+### Fixed
+- A gate test that fails once and passes on a rerun counts as passed (event `flaky_gate`). In dealerline-5, B11 was a build fix for a health test with a 5 s start timeout. It passes alone and fails under load, so B11 blocked three times on code that was fine.
+
+### Added
+- When verify fails on a `grep -q PATTERN FILE`, the worker now sees which pattern is missing and the closest lines in that file. R1.1.1.1 built fine and blocked on a grep for an exact type path, with only cargo output to go on.
+
 ## [0.5.51]
 
 ### Fixed
