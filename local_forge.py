@@ -35,7 +35,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.62"
+__version__ = "0.5.63"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -529,7 +529,11 @@ def grep_misses(vc: str, root: pathlib.Path, limit: int = 3) -> str:
     for m in GREP_Q_RX.finditer(vc or ""):
         neg, flags, pat, file = m.group(1), m.group(2), m.group(3) or m.group(4), m.group(5)
         f = root / file
-        if neg or not f.is_file():
+        after, before = vc[m.end():], vc[:m.start()]
+        negative = (re.match(r"\s*(?:&&|;\s*then)\s*\{?\s*(?:echo[^;&|]*[;&]+\s*)?(?:cat[^;&|]*[;&]+\s*)?exit\s+[1-9]", after)
+                    or re.search(r"\bif\s+!?\s*$", before) and re.match(r"\s*;\s*then\s+[^;]*exit\s+[1-9]", after))
+        output = file.startswith("/") or re.search(r"(?:>|\btee\s+(?:-a\s+)?)\s*" + re.escape(file) + r"\b", vc)
+        if neg or negative or output or not f.is_file():  # a match that fails the check, or the verify's own log
             continue
         ext = "E" if "E" in flags else ""
         icase = "i" if "i" in flags else ""
@@ -855,6 +859,15 @@ def compile_errors(root: pathlib.Path, stack_id: str) -> tuple[int | None, str]:
     if rc == 0:
         return 0, text
     return len(COMPILE_ERR_RX.findall(text)) or None, text
+
+
+HEAVY_VERIFY_RX = re.compile(r"\bcargo (?:test|build|nextest)\b|\bgo test\b|\bmvn\b|\bgradle\b")
+
+
+def verify_timeout(cmd: str) -> int:
+    """A verify that builds and tests the whole crate can take minutes while the local model loads the machine.
+    Killing it at 120 s reports a timeout the code did not cause."""
+    return 360 if HEAVY_VERIFY_RX.search(cmd or "") else 120
 
 
 def hidden_compile_errors(root: pathlib.Path, output: str, limit: int = 2500) -> str:
@@ -2759,7 +2772,7 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
         if wrote:
             # Run the verify for the worker after each edit turn: it saves a tool turn and stops the loop on success.
             task["verify_cmd"] = localize_cmd(task["verify_cmd"], root)
-            vrc, vout, verr = run_sh(task["verify_cmd"], root, timeout=120)
+            vrc, vout, verr = run_sh(task["verify_cmd"], root, timeout=verify_timeout(task["verify_cmd"]))
             vcomb = (vout + "\n" + verr).strip()
             if vrc == 0 and not find_fake_pass(vcomb) and not (not task.get("build_fix") and no_tests_ran(vcomb, task["verify_cmd"])):
                 print(f"  [worker:{task['id']}] verify passed after turn {turn}, stopping early", flush=True)
@@ -2792,7 +2805,7 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
 
     # Deterministic Verification Gate (ground truth)
     task["verify_cmd"] = localize_cmd(task["verify_cmd"], root)
-    rc, out, err = run_sh(task["verify_cmd"], root, timeout=120)
+    rc, out, err = run_sh(task["verify_cmd"], root, timeout=verify_timeout(task["verify_cmd"]))
     combined = (out + "\n" + err).strip()
     passed = rc == 0
     fake = (find_fake_pass(combined) or (None if task.get("build_fix") else no_tests_ran(combined, task["verify_cmd"]))) if passed else None

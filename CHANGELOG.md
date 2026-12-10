@@ -2,6 +2,12 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.63]
+
+### Fixed
+- A verify that runs `cargo test`, `cargo build` or `go test` gets 360 s. Before, it was killed at 120 s while the local model loaded the machine, and a task lost 6 attempts to timeouts that its code did not cause.
+- The worker gets a "verify needs this pattern" note only for greps that must match. Before, it also got the note for a negative check (`grep -q error out && exit 1`) and for a grep of the verify's own log file, so the note asked for the opposite of what the check wants.
+
 ## [0.5.62]
 
 ### Fixed

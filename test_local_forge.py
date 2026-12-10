@@ -1405,6 +1405,10 @@ def test_duplicate_blocked_task_is_superseded():
     neg = "pytest 2>&1 | tee o.txt && grep -q 'FAILED' o.txt && { echo bad; exit 1; } || true"
     assert lf.keep_exit_code(neg) == neg, lf.keep_exit_code(neg)
     assert lf.keep_exit_code("go test ./... || true") == "go test ./..."
+    (r / "src/x.rs").write_text("fn a() {}\n")
+    assert lf.grep_misses("cargo check > o.out; grep -qi 'error' o.out && { echo bad; exit 1; }; grep -q 'fn zed' src/x.rs", r).count("verify needs") == 1
+    assert lf.grep_misses("if grep -q 'panic' src/x.rs; then exit 1; fi", r) == ""
+    assert lf.verify_timeout("cargo check && cargo test --all-targets") == 360 and lf.verify_timeout("grep -q x f") == 120
     orig = lf.compile_errors
     lf.compile_errors = lambda root, sid: (1, "src/server.rs:9:5: error[E0425]: cannot find value `x` in this scope\nwarning: unused")
     try:
