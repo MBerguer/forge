@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.65]
+
+### Fixed
+- After a failed verify, the worker's note lists each compile error with its file and line. Before, the note showed only the last 25 lines. Cargo prints errors first and warnings after, so the worker saw only warnings and its verify's "compilation failed" message.
+
 ## [0.5.64]
 
 ### Added

@@ -35,7 +35,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.64"
+__version__ = "0.5.65"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -868,6 +868,19 @@ def verify_timeout(cmd: str) -> int:
     """A verify that builds and tests the whole crate can take minutes while the local model loads the machine.
     Killing it at 120 s reports a timeout the code did not cause."""
     return 360 if HEAVY_VERIFY_RX.search(cmd or "") else 120
+
+
+def error_digest(text: str, limit: int = 12) -> str:
+    """Each compile error with the location line under it. Cargo prints errors first and warnings after,
+    so the tail of a long output often shows only warnings."""
+    lines, out = (text or "").splitlines(), []
+    for i, l in enumerate(lines):
+        if COMPILE_ERR_RX.search(l):
+            loc = next((x.strip() for x in lines[i + 1:i + 3] if x.strip().startswith("-->")), "")
+            out.append(l.strip() + (f"  {loc}" if loc else ""))
+            if len(out) >= limit:
+                break
+    return "\n".join(out)
 
 
 def hidden_compile_errors(root: pathlib.Path, output: str, limit: int = 2500) -> str:
@@ -2788,6 +2801,9 @@ def execute_worker_node(root: pathlib.Path, api_url: str, model: str, task: dict
             if hidden:
                 vcomb += "\n" + hidden
             tail = "\n".join(vcomb.splitlines()[-25:])
+            digest = error_digest(vcomb)
+            if digest and digest.splitlines()[0].split("  -->")[0] not in tail:
+                tail = "Compile errors (from the top of the output):\n" + digest + "\n...\n" + "\n".join(vcomb.splitlines()[-8:])
             note = f"[forge] verify_cmd after your edits: FAIL (exit={vrc})\n```\n{tail}\n```\nFix the cause and write the files again."
             gm = grep_misses(task["verify_cmd"], root)
             if gm:

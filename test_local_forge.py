@@ -1413,6 +1413,9 @@ def test_duplicate_blocked_task_is_superseded():
                  ("error: expected item after doc comment", "`//`")]:
         h, _ = lf.rust_hints(e)
         assert h and w in h[0], (e, h)
+    big = "error: comparison operators cannot be chained\n  --> src/server.rs:40:9\n" + "warning: unused\n" * 40 + "FAIL"
+    d = lf.error_digest(big)
+    assert d == "error: comparison operators cannot be chained  --> src/server.rs:40:9", d
     assert lf.verify_timeout("cargo check && cargo test --all-targets") == 360 and lf.verify_timeout("grep -q x f") == 120
     orig = lf.compile_errors
     lf.compile_errors = lambda root, sid: (1, "src/server.rs:9:5: error[E0425]: cannot find value `x` in this scope\nwarning: unused")
