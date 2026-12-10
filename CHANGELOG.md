@@ -2,6 +2,15 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.58]
+
+### Fixed
+- The E0063 fix now finds struct literals in cargo's short error format, which the gate uses. Before, the test files that needed the new field were never given to the worker, so the same error repeated for hours.
+- A blocked task that duplicates open tasks goes to the one whose title is closest, so a route task goes to the task that registers the route.
+
+### Added
+- Rust hints for `query_map` on a locked connection, private functions, a router passed to `axum::serve` before `.with_state`, and unclosed braces.
+
 ## [0.5.57]
 
 ### Added

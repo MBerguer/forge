@@ -1381,6 +1381,12 @@ def test_duplicate_blocked_task_is_superseded():
     assert h and "axum::serve" in h[0], h
     h, _ = lf.rust_hints("Path segments must not start with `:`. For capture groups, use `{capture}`.")
     assert h and "{id}" in h[0], h
+    _, f = lf.rust_hints("tests/a.rs:20:5: error[E0063]: missing field `clock` in initializer of `AppState`")
+    assert f == {"tests/a.rs"}, f
+    t = [{"id": "A", "status": "blocked", "title": "Register POST /x route on the router"},
+         {"id": "B", "status": "pending", "title": "Write integration test for POST /x"},
+         {"id": "C", "status": "pending", "title": "Register POST /x route in main.rs"}]
+    assert lf.duplicate_of(t[0], t)["id"] == "C"
     return True
 results.append(("a blocked task another open task duplicates is dropped; axum 0.8 hints", _safe(test_duplicate_blocked_task_is_superseded)))
 

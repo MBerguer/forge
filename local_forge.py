@@ -35,7 +35,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.57"
+__version__ = "0.5.58"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -1571,11 +1571,20 @@ RUST_HINTS = [
     (r"can't compare `[^`]*Value` with `[^`]*StatusCode`|can't compare `[^`]*StatusCode` with `[^`]*Value`",
      "Compare the status and the body apart: `assert_eq!(resp.status(), StatusCode::OK);` then read the body "
      "as JSON with `let v: serde_json::Value = resp.json().await?;` and check its fields.", None),
+    (r"no method named `query_map` found for [^\n]*(?:Connection|MutexGuard)",
+     "rusqlite: `query_map` belongs to a prepared statement. Write `let conn = state.db.lock().unwrap(); "
+     "let mut stmt = conn.prepare(sql)?; let rows = stmt.query_map(params, |r| ...)?.collect::<Result<Vec<_>, _>>()?;`.", None),
+    (r"E0603\]: function `(\w+)` is private",
+     "`{0}` is private. Add `pub` to `fn {0}` in the file that defines it.", None),
+    (r"Router<\w+>: [^\n]*Service<IncomingStream",
+     "axum: `serve` takes a router with its state already set. Call `.with_state(state)` on the router and pass that to `axum::serve`.", None),
+    (r"unclosed delimiter|unexpected closing delimiter",
+     "A brace is missing or extra. Write the whole file again with write_file and check that every `{{` has its `}}`.", None),
     (r"E0063\]: missing fields? `(\w+)`[^\n]*in initializer of `(?:\w+::)*(\w+)`",
      "A struct got a new field `{0}`, and every `{1} {{ ... }}` literal must set it, tests included. "
      "Find them with `grep -rn '{1} {{' src tests` and add the field in each one.", None),
 ]
-E0063_SITE_RX = re.compile(r"error\[E0063\][^\n]*\n\s*-->\s*([^\s:]+):\d+")
+E0063_SITE_RX = re.compile(r"error\[E0063\][^\n]*\n\s*-->\s*([^\s:]+):\d+|^\s*([^\s:]+\.rs):\d+:\d+: error\[E0063\]", re.M)
 
 
 def rust_hints(err: str, limit: int = 4) -> tuple[list[str], set[str]]:
@@ -1588,7 +1597,7 @@ def rust_hints(err: str, limit: int = 4) -> tuple[list[str], set[str]]:
                 files.add(extra)
         if len(hints) >= limit:
             break
-    files |= set(E0063_SITE_RX.findall(err or ""))  # each struct literal to fix, often in tests the task does not own
+    files |= {a or b for a, b in E0063_SITE_RX.findall(err or "")}  # each struct literal to fix, often in tests the task does not own
     return hints, files
 
 
@@ -1965,10 +1974,10 @@ def duplicate_of(task: dict, tasks: list[dict]) -> dict | None:
     mine = set(claimed_routes(task))
     if not mine:
         return None
-    for t in tasks:
-        if t is not task and t.get("status") in ("pending", "in_progress") and mine <= set(claimed_routes(t)):
-            return t
-    return None
+    words = lambda t: set(re.findall(r"[a-z]{4,}", (t.get("title") or "").lower()))
+    found = [t for t in tasks
+             if t is not task and t.get("status") in ("pending", "in_progress") and mine <= set(claimed_routes(t))]
+    return max(found, key=lambda t: len(words(t) & words(task)), default=None)  # the closest title does the same job
 
 
 def rewire_dependencies(tasks: list[dict], parent_id: str, last_child_id: str):
