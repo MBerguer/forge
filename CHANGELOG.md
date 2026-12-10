@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.55]
+
+### Fixed
+- Before forge adds a build fix, it runs the gate on the same commit in a clean worktree (event `gate_env_only`). If it passes there, the code is fine and the failure comes from the project folder, so no build fix is made and open ones close. dealerline-5 made three build fixes (B12, B13, B14) for a health test that passes in a clean worktree. Each one blocked.
+
 ## [0.5.54]
 
 ### Added

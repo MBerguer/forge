@@ -1337,6 +1337,23 @@ def test_reap_strays():
             p.kill()
 results.append(("programs a project built and left running are stopped, others are kept", _safe(test_reap_strays)))
 
+
+def test_gate_env_only_failure_makes_no_build_fix():
+    r = pathlib.Path(tempfile.mkdtemp())
+    subprocess.run("git init -q && git config user.email t@t && git config user.name t && mkdir .forge && echo x > ok "
+                   "&& git add ok && git commit -qm init", shell=True, cwd=r)
+    stack = {"id": "fake", "gate": [("test ! -f local.junk", lambda _r: True)]}
+    (r / "local.junk").write_text("")   # an untracked local file breaks the gate here only
+    state = {"tasks": [{"id": "T1", "status": "pending"}, {"id": "B1", "status": "blocked", "build_fix": True}]}
+    lf.save_tasks(r, state)
+    none = lf.ensure_green_build(r, stack, state) is None
+    closed = state["tasks"][1]["status"] == "done" and not any(t["id"] == "B2" for t in state["tasks"])
+    (r / "ok").unlink(); subprocess.run("git commit -qam rm", shell=True, cwd=r)
+    stack2 = {"id": "fake", "gate": [("test -f ok", lambda _r: True)]}
+    fix = lf.ensure_green_build(r, stack2, {"tasks": [{"id": "T1", "status": "pending"}]})
+    return none and closed and fix is not None and "gate_env_only" in (r / ".forge/events.jsonl").read_text()
+results.append(("a gate that fails only in the project folder makes no build fix", _safe(test_gate_env_only_failure_makes_no_build_fix)))
+
 for name, ok in results:
     print(("PASS " if ok else "FAIL ") + name)
 print(f"{sum(o for _, o in results)}/{len(results)} passed")

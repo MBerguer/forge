@@ -35,7 +35,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.54"
+__version__ = "0.5.55"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -610,6 +610,29 @@ def audit_routes(root: pathlib.Path, state: dict) -> dict | None:
     return task
 
 
+def gate_in_clean_tree(root: pathlib.Path, stack: dict) -> bool | None:
+    """Run the stack gate on HEAD in a fresh worktree. True means the code is fine and the failure comes from this
+    folder: leftover processes, local files, a busy port. A build fix cannot repair that, so none is created.
+    dealerline-5 made three build fixes (B12-B14) for a health test that passes in a clean worktree."""
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="forge-clean-"))
+    wt = tmp / "wt"
+    rc, _, _ = run_sh(f"git worktree add -q --detach '{wt}' HEAD", root, timeout=120)
+    if rc:
+        shutil.rmtree(tmp, ignore_errors=True)
+        return None
+    try:
+        env = f"CARGO_TARGET_DIR='{forge_dir(root) / 'clean-target'}' " if stack.get("id") == "rust" else ""
+        for cmd, cond in stack["gate"]:
+            if cond(wt):
+                rc, _, _ = run_sh(env + cmd, wt, timeout=1800)
+                if rc:
+                    return False
+        return True
+    finally:
+        run_sh(f"git worktree remove --force '{wt}'", root, timeout=120)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def ensure_green_build(root: pathlib.Path, stack: dict, state: dict) -> dict | None:
     """The last commit must build and pass its own tests. When it does not, the first task is to fix the build,
     with the compiler output as evidence: every other task would fail on the same error."""
@@ -625,6 +648,15 @@ def ensure_green_build(root: pathlib.Path, stack: dict, state: dict) -> dict | N
         save_tasks(root, state)
         print(f"[forge] the build is green; closed {', '.join(t['id'] for t in open_fix)}", flush=True)
     if ok or not build_cmd(root, stack) or any(t["status"] in ("pending", "in_progress") for t in open_fix):
+        return None
+    if gate_in_clean_tree(root, stack):
+        log_event(root, "gate_env_only", {"out": out[-300:]})
+        print("[forge] the gate fails here but passes on the same commit in a clean worktree: the code is fine, "
+              "no build fix", flush=True)
+        for t in open_fix:
+            t["status"] = "done"
+            log_event(root, "build_fix_obsolete", {"id": t["id"]})
+        save_tasks(root, state)
         return None
     named = [m.group(1) for m in ERROR_PATH.finditer(out)] + re.findall(r'File "(?:\./)?([^"]+)", line \d+', out)
     files = sorted({f.lstrip("./") for f in named if (root / f.lstrip("./")).is_file()})[:8]
@@ -887,7 +919,7 @@ BUILD_OUTPUT = {"rust": ["target/"], "node": ["node_modules/", "dist/"], "node-t
 
 
 FORGE_RUNTIME = [".forge/events.jsonl", ".forge/supervisor.json", ".forge/forge.lock", ".forge/*.log", ".forge/*.tmp",
-                 ".forge/carry/"]
+                 ".forge/carry/", ".forge/clean-target/"]
 
 
 DATA_FILES = ["*.db", "*.db-journal", "*.db-wal", "*.db-shm", "*.sqlite", "*.sqlite3"]
