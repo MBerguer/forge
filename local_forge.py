@@ -35,7 +35,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.58"
+__version__ = "0.5.59"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -3252,6 +3252,17 @@ def claimed_routes(task: dict) -> list[str]:
     return out[:12]
 
 
+def route_duty(task: dict, tasks: list[dict]) -> list[str]:
+    """Routes this task must make answer. A route in the title is the task's job. A route only in the description
+    is context, unless no other open task names it in its title: then nobody else will build it."""
+    title = claimed_routes({"title": task.get("title", "")})
+    if title:
+        return title
+    others = {r for t in tasks if t is not task and t.get("status") in ("pending", "in_progress")
+              for r in claimed_routes({"title": t.get("title", "")})}
+    return [r for r in claimed_routes(task) if r not in others]
+
+
 def router_files(root: pathlib.Path) -> list[str]:
     """Files that build the router or start the program: where a route gets registered."""
     out = []
@@ -3902,7 +3913,7 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
                     else:
                         save_gate_fields(root, serves="yes")
                 # A build fix only has to build: the routes its text names belong to the tasks that add them.
-                routes = task.get("must_route") or ([] if task.get("build_fix") else claimed_routes(task))
+                routes = task.get("must_route") or ([] if task.get("build_fix") else route_duty(task, state["tasks"]))
                 if passed and routes and load_gate(root).get("run_cmd"):
                     miss = unrouted(root, routes)
                     if miss is not None and not miss:

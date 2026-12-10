@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.59]
+
+### Fixed
+- The route check after a task asks only for the routes that are the task's job. A route in the title belongs to the task. A route that appears only in the description belongs to the task only when no other open task has it in its title. Before, a task that only added a handler failed with NOT ROUTED for a route that the next task registers.
+
 ## [0.5.58]
 
 ### Fixed

@@ -1288,7 +1288,7 @@ def test_build_fix_and_struct_literal_hints():
     ok = len(hints) == 1 and "AppState {" in hints[0] and "`clock`" in hints[0]
     ok = ok and {"tests/unit_test_dealership.rs", "tests/dealership_list.rs"} <= files
     src = open(lf.__file__).read()
-    return ok and '[] if task.get("build_fix") else claimed_routes(task)' in src
+    return ok and '[] if task.get("build_fix") else route_duty(task' in src
 results.append(("a build fix skips route checks, and a new struct field points at every literal to update", _safe(test_build_fix_and_struct_literal_hints)))
 
 
@@ -1387,6 +1387,12 @@ def test_duplicate_blocked_task_is_superseded():
          {"id": "B", "status": "pending", "title": "Write integration test for POST /x"},
          {"id": "C", "status": "pending", "title": "Register POST /x route in main.rs"}]
     assert lf.duplicate_of(t[0], t)["id"] == "C"
+    t5 = {"id": "T5", "status": "in_progress", "title": "Wire POST /calls route",
+          "description": "Add .route(\"/calls\"). Keep POST /clock/advance working."}
+    assert lf.route_duty(t5, [t5]) == ["POST /calls"]
+    h = {"id": "H", "status": "in_progress", "title": "Add clock_advance handler", "description": "Handler for POST /clock/advance."}
+    reg = {"id": "G", "status": "pending", "title": "Register POST /clock/advance route", "description": ""}
+    assert lf.route_duty(h, [h, reg]) == [] and lf.route_duty(h, [h]) == ["POST /clock/advance"]
     return True
 results.append(("a blocked task another open task duplicates is dropped; axum 0.8 hints", _safe(test_duplicate_blocked_task_is_superseded)))
 
