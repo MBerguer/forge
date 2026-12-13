@@ -35,7 +35,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.68"
+__version__ = "0.5.69"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -448,7 +448,21 @@ def localize_cmd(cmd: str, root: pathlib.Path) -> str:
             break
         out = new
     out = re.sub(r"^\s*(&&|;|\|\|)\s*", "", out)
-    return route_grep_file(loud_test_grep(keep_exit_code(mktemp_tail_x(drop_output_trims(out or (cmd or ""))))), root)
+    return route_grep_file(loud_test_grep(keep_exit_code(echo_captured_tests(mktemp_tail_x(drop_output_trims(out or (cmd or "")))))), root)
+
+
+CAPTURED_TEST = re.compile(r"""(\b([A-Za-z_]\w*)=("?)\$\(\s*(?:cargo (?:test|nextest)|go test|pytest|python3? -m pytest|npm test|node --test)\b[^()]*\)\3\s*;(?:\s*([A-Za-z_]\w*)=\$\?\s*;)?)""")
+
+
+def echo_captured_tests(cmd: str) -> str:
+    """`out="$(cargo test 2>&1)"; ... printf "$out"` only on failure hides the test result line on success, and the
+    fake-pass check then rejects a real pass. Print the captured output right after it is captured."""
+    def fix(m):
+        rest = cmd[m.end():m.end() + 40]
+        if re.match(r'\s*(printf\s+\S+\s+"?\$\{?%s\b|echo\s+"?\$\{?%s\b)' % (m.group(2), m.group(2)), rest):
+            return m.group(0)
+        return m.group(0) + " printf '%%s\\n' \"$%s\";" % m.group(2)
+    return CAPTURED_TEST.sub(fix, cmd or "")
 
 
 MKTEMP_SUFFIX = re.compile(r"(\bmktemp\s+(?:-\w+\s+)*['\"]?[^\s'\"]*?X{3,}(?!X))([.-][\w.-]*)(['\"]?)(?=[\s)])")

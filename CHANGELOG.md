@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.69] - 2026-12-13
+
+### Fixed
+- Some verify commands store the test output in a variable and print it only when the tests fail. On a pass the test result line was hidden, so forge called the pass fake and failed the task 3 times. Forge now prints the stored output right after the tests run.
+
 ## [0.5.68] - 2026-12-13
 
 ### Fixed
