@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.66]
+
+### Changed
+- The default model is now `qwen/qwen4-35b-a3b`, the MLX 4-bit build in LM Studio. It needs the LM Studio MLX engine 1.16 or later, because older engines do not know the `qwen4_moe` model type. On a 64 GB Mac it loads in 30 GiB, passes the tool-call probe and writes about 38 tokens per second.
+
 ## [0.5.65]
 
 ### Fixed

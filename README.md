@@ -27,7 +27,7 @@ It plans, writes tests first, builds one small task at a time, fixes its own fai
 
 ```text
 [start] project url-shortener · stack go · 6.0 h
-  ok  llm worker: http://127.0.0.1:1234/v1 qwen3.8-35b-a3b-distill
+  ok  llm worker: http://127.0.0.1:1234/v1 qwen/qwen4-35b-a3b
   ok  toolchain go: go version go1.25.6 darwin/arm64
   ok  python3 (acceptance harness): Python 3.11.10
 [forge:plan] Stack: go
@@ -173,7 +173,7 @@ Short version from that benchmark:
 
 | Your machine | Start with |
 | --- | --- |
-| Apple Silicon, 64 GB | `qwen3.8-35b-a3b-distill` Q4_K_M, 64K context, `--parallel 1` |
+| Apple Silicon, 64 GB | `qwen/qwen4-35b-a3b` MLX 4-bit, 64K context, `--parallel 1` (needs LM Studio MLX engine 1.16 or later) |
 | A stronger model available | use it as Architect only: `FORGE_ARCHITECT_MODEL` |
 
 ## Install
@@ -239,7 +239,7 @@ Nothing is required. These environment variables are there when you need them:
 | Variable | Default | Use |
 | --- | --- | --- |
 | `FORGE_API_URL` | `http://127.0.0.1:1234/v1` | LLM server for the worker |
-| `FORGE_MODEL` | `qwen3.8-35b-a3b-distill` | Model id on that server |
+| `FORGE_MODEL` | `qwen/qwen4-35b-a3b` | Model id on that server |
 | `FORGE_API_KEY` | none | Bearer token, if the server needs one |
 | `FORGE_ARCHITECT_API_URL` / `_MODEL` / `_API_KEY` | same as worker | A stronger model for planning, review and QA |
 | `FORGE_HOME` | `~/.local-forge` | Project registry, lessons, bench results |

@@ -35,7 +35,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.65"
+__version__ = "0.5.66"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -44,7 +44,7 @@ EXIT_BLOCKED = 2      # a node is blocked (or pending behind a blocked node)
 EXIT_ACCEPT_FAIL = 3  # acceptance failed and the fix rounds ran out
 EXIT_BUDGET = 4       # the time budget ran out with work left
 EXIT_LOCKED = 5       # another run holds the project lock
-DEFAULT_MODEL = os.environ.get("FORGE_MODEL", "qwen3.8-35b-a3b-distill")
+DEFAULT_MODEL = os.environ.get("FORGE_MODEL", "qwen/qwen4-35b-a3b")
 LMS_BIN = os.environ.get("LMS_BIN", str(pathlib.Path.home() / ".lmstudio/bin/lms"))
 
 WORKER_TOOLS = [
