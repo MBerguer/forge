@@ -1416,6 +1416,20 @@ def test_duplicate_blocked_task_is_superseded():
     big = "error: comparison operators cannot be chained\n  --> src/server.rs:40:9\n" + "warning: unused\n" * 40 + "FAIL"
     d = lf.error_digest(big)
     assert d == "error: comparison operators cannot be chained  --> src/server.rs:40:9", d
+    t = [{"id": "A", "status": "blocked", "depends_on": ["P"], "title": "Register GET /inbox route"},
+         {"id": "B", "status": "pending", "depends_on": ["A"], "title": "Assert ordering"},
+         {"id": "C", "status": "pending", "depends_on": ["B"], "title": "Prove GET /inbox route is reachable"},
+         {"id": "D", "status": "pending", "depends_on": ["A"], "title": "Next feature"}]
+    lf.supersede_dependencies(t, t[0], t[2])
+    assert t[1]["depends_on"] == ["P"] and t[2]["depends_on"] == ["B"] and t[3]["depends_on"] == ["C"], t
+    cyc = [{"id": "X", "status": "pending", "depends_on": ["Y"]}, {"id": "Y", "status": "pending", "depends_on": ["X"]}]
+    assert lf.break_dependency_cycles(cyc) == ["X->Y"] and cyc[0]["depends_on"] == [] and cyc[1]["depends_on"] == ["X"]
+    xml = "<tool_call>\n<function=run_bash>\n<parameter=command>\nwc -l src/main.rs\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=list_files>\n</function>\n</tool_call>"
+    tc = lf.text_tool_calls(xml)
+    assert [c["function"]["name"] for c in tc] == ["run_bash", "list_files"], tc
+    assert _json.loads(tc[0]["function"]["arguments"]) == {"command": "wc -l src/main.rs"}, tc
+    tc = lf.text_tool_calls('<tool_call>{"name": "read_file", "arguments": {"path": "a.rs"}}</tool_call>')
+    assert tc and _json.loads(tc[0]["function"]["arguments"]) == {"path": "a.rs"}, tc
     assert lf.verify_timeout("cargo check && cargo test --all-targets") == 360 and lf.verify_timeout("grep -q x f") == 120
     orig = lf.compile_errors
     lf.compile_errors = lambda root, sid: (1, "src/server.rs:9:5: error[E0425]: cannot find value `x` in this scope\nwarning: unused")

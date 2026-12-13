@@ -35,7 +35,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.66"
+__version__ = "0.5.67"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -1314,7 +1314,20 @@ def call_llm(api_url: str, model: str, messages: list, tools: list | None = None
             if slow:
                 print(slow, flush=True)
             ch = data["choices"][0]
-            return ch["message"], ch.get("finish_reason"), data.get("usage") or {}, dt
+            msg, fr = ch["message"], ch.get("finish_reason")
+            if tools and not msg.get("tool_calls"):
+                tcs = text_tool_calls(msg.get("content") or "")
+                if tcs:  # the server did not parse the model's tool-call format: do it here
+                    msg["tool_calls"], fr = tcs, "tool_calls"
+                    msg["content"] = TEXT_TC_RX.sub("", msg.get("content") or "").strip()
+                    LLM_STATS["text_tool_calls"] = LLM_STATS.get("text_tool_calls", 0) + 1
+            if (not tools and fr == "length" and not (msg.get("content") or "").strip()
+                    and payload["max_tokens"] < ctx // 2):
+                # all tokens went to thinking: give the answer room and ask again
+                payload["max_tokens"] = min(payload["max_tokens"] * 2, ctx // 2)
+                print(f"[forge] the model spent every token thinking, asking again with max_tokens={payload['max_tokens']}", flush=True)
+                continue
+            return msg, fr, data.get("usage") or {}, dt
         except Exception as e:
             last_err = e
             body = ""
@@ -1333,6 +1346,36 @@ def call_llm(api_url: str, model: str, messages: list, tools: list | None = None
             print(f"[forge] LLM call error (attempt {attempt}/{retries}): {e} — retrying in {wait_s}s", flush=True)
             time.sleep(wait_s)
     raise RuntimeError(f"LLM call failed after {retries} retries: {last_err}")
+
+
+TEXT_TC_RX = re.compile(r"<tool_call>(.*?)(?:</tool_call>|$)", re.S)
+TEXT_FN_RX = re.compile(r"<function=([\w.\-]+)>(.*?)(?:</function>|$)", re.S)
+TEXT_PARAM_RX = re.compile(r"<parameter=([\w.\-]+)>\n?(.*?)\n?</parameter>", re.S)
+
+
+def text_tool_calls(content: str) -> list[dict]:
+    """Tool calls the model wrote as text: Qwen XML (<function=name><parameter=k>v</parameter>) or
+    JSON ({"name": ..., "arguments": {...}}) inside <tool_call> tags."""
+    out = []
+    for i, m in enumerate(TEXT_TC_RX.finditer(content or "")):
+        body = m.group(1).strip()
+        name, args = None, {}
+        fm = TEXT_FN_RX.search(body)
+        if fm:
+            name = fm.group(1)
+            args = {k: v for k, v in TEXT_PARAM_RX.findall(fm.group(2))}
+        else:
+            try:
+                j = json.loads(body)
+                name, args = j.get("name"), j.get("arguments") or j.get("parameters") or {}
+                if isinstance(args, str):
+                    args = json.loads(args)
+            except Exception:
+                continue
+        if name:
+            out.append({"id": f"text_call_{i}", "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(args)}})
+    return out
 
 
 PROBE_TOOL = {"type": "function", "function": {"name": "write_file", "description": "Write a file.",
@@ -2023,8 +2066,7 @@ def replan_blocked(root: pathlib.Path, api_url: str, model: str, tasks: list[dic
         if dup:  # another open task builds the same routes: drop this one, do not plan a second copy
             task["status"] = "split"
             task["superseded_by"] = dup["id"]
-            rewire_dependencies(tasks, task["id"], dup["id"])
-            dup["depends_on"] = [d for d in dup.get("depends_on") or [] if d != dup["id"]]
+            supersede_dependencies(tasks, task, dup)
             log_event(root, "task_superseded", {"id": task["id"], "by": dup["id"], "routes": claimed_routes(task)})
             done.append(task["id"])
             continue
@@ -2059,6 +2101,49 @@ def duplicate_of(task: dict, tasks: list[dict]) -> dict | None:
     found = [t for t in tasks
              if t is not task and t.get("status") in ("pending", "in_progress") and mine <= set(claimed_routes(t))]
     return max(found, key=lambda t: len(words(t) & words(task)), default=None)  # the closest title does the same job
+
+
+def _ancestors(tasks: list[dict], tid: str) -> set[str]:
+    by = {t["id"]: t for t in tasks}
+    seen, stack = set(), list((by.get(tid) or {}).get("depends_on") or [])
+    while stack:
+        d = stack.pop()
+        if d not in seen:
+            seen.add(d)
+            stack += (by.get(d) or {}).get("depends_on") or []
+    return seen
+
+
+def supersede_dependencies(tasks: list[dict], task: dict, dup: dict):
+    """Tasks that waited for `task` now wait for `dup`. A task that `dup` itself waits for cannot wait for `dup`:
+    that is a cycle and nothing runs. It inherits `task`'s own dependencies."""
+    before = _ancestors(tasks, dup["id"]) | {dup["id"]}
+    own = [d for d in task.get("depends_on") or [] if d != dup["id"]]
+    for t in tasks:
+        deps = t.get("depends_on") or []
+        if task["id"] not in deps:
+            continue
+        repl = [d for d in own if d != t["id"]] if t["id"] in before else [dup["id"]]
+        new = []
+        for d in deps:
+            for x in (repl if d == task["id"] else [d]):
+                if x not in new and x != t["id"]:
+                    new.append(x)
+        t["depends_on"] = new
+
+
+def break_dependency_cycles(tasks: list[dict]) -> list[str]:
+    """Open tasks that wait for each other never run. Drop the edge that closes each cycle."""
+    by = {t["id"]: t for t in tasks}
+    fixed = []
+    for t in tasks:
+        if t.get("status") not in ("pending", "in_progress"):
+            continue
+        for d in list(t.get("depends_on") or []):
+            if d == t["id"] or t["id"] in _ancestors(tasks, d):
+                t["depends_on"] = [x for x in t["depends_on"] if x != d]
+                fixed.append(f"{t['id']}->{d}")
+    return fixed
 
 
 def rewire_dependencies(tasks: list[dict], parent_id: str, last_child_id: str):
@@ -3802,6 +3887,11 @@ def run_loop(root: pathlib.Path, api_url: str, architect_model: str, worker_mode
             append_progress(root, f"Startup recovery reset nodes to pending: {', '.join(recovered)}")
             print(f"[forge] Recovered nodes to pending: {', '.join(recovered)}", flush=True)
 
+        cycles = break_dependency_cycles(state.get("tasks", []))
+        if cycles:
+            save_tasks(root, state)
+            log_event(root, "dependency_cycle_broken", {"edges": cycles})
+            print(f"[forge] Broke dependency cycles: {', '.join(cycles)}", flush=True)
         worker_model, api_url = pick_worker(root, api_url, worker_model, architect_model, arch_url)
         reap_strays(root)
         untracked = ensure_ignores(root, stack["id"])

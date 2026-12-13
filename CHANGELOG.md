@@ -2,6 +2,14 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.67]
+
+### Fixed
+- Dropping a duplicate task no longer creates a dependency cycle. A task that the open duplicate itself waits for now inherits the dropped task's own dependencies. Before, two tasks waited for each other, nothing could run, and the supervisor stopped with 12 tasks pending.
+- Each run starts by breaking any dependency cycle among open tasks and logs `dependency_cycle_broken`.
+- Tool calls that the model writes as text inside `<tool_call>` tags, in Qwen XML or JSON form, become real tool calls. With long prompts Qwen 4 writes them as text, and the server returned 0 tool calls, so the worker never edited a file.
+- When a call without tools returns no text because every token went to thinking, it is sent once more with twice the token room. Before, the planner got an empty reply and could not repair or rewrite a task.
+
 ## [0.5.66]
 
 ### Changed
