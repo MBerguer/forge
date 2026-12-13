@@ -35,7 +35,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.69"
+__version__ = "0.5.70"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -474,7 +474,7 @@ def mktemp_tail_x(cmd: str) -> str:
     return MKTEMP_SUFFIX.sub(lambda m: m.group(1) + m.group(3), cmd or "")
 
 
-TEST_GREP_Q = re.compile(r"(\b(?:cargo (?:test|nextest)|go test|pytest|npm test|node --test)\b(?:>&|&>|[^|;&])*\|\s*grep\s+)-q(\w*)\s")
+TEST_GREP_Q = re.compile(r"(\b(?:cargo (?:test|nextest)|go test|pytest|npm test|node --test)\b(?:>&|&>|[^|;&])*\|\s*grep\s+)-([A-Za-z]*)q([A-Za-z]*)\s")
 
 
 def loud_test_grep(cmd: str) -> str:
@@ -482,7 +482,7 @@ def loud_test_grep(cmd: str) -> str:
     on `test result: FAILED`. Show the grep's lines and keep the test's exit code with pipefail."""
     if not TEST_GREP_Q.search(cmd or ""):
         return cmd
-    out = TEST_GREP_Q.sub(lambda m: m.group(1) + (f"-{m.group(2)} " if m.group(2) else ""), cmd)
+    out = TEST_GREP_Q.sub(lambda m: m.group(1) + (f"-{m.group(2)}{m.group(3)} " if m.group(2) + m.group(3) else ""), cmd)
     return out if "pipefail" in out else "set -o pipefail; " + out
 
 

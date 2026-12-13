@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.70] - 2026-12-13
+
+### Fixed
+- `cargo test | grep -Eiq ...` still hid the test output. The quiet-grep fix only matched a bare `-q`. It now also removes `q` from combined flags like `-Eiq`.
+
 ## [0.5.69] - 2026-12-13
 
 ### Fixed
