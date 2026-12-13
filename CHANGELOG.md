@@ -2,6 +2,11 @@
 
 All notable changes to forge. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.68] - 2026-12-13
+
+### Fixed
+- Verify commands with `mktemp /tmp/x.XXXXXX.log` failed on macOS. BSD mktemp only fills the X's at the end of the template, so the first run made the literal file and every later run failed with "File exists". Forge now drops the suffix after the X's.
+
 ## [0.5.67]
 
 ### Fixed

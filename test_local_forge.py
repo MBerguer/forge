@@ -1365,6 +1365,9 @@ def test_gate_timeout_note():
 results.append(("a gate test that fails on a timeout says to raise the waits", _safe(test_gate_timeout_note)))
 
 def test_duplicate_blocked_task_is_superseded():
+    assert lf.mktemp_tail_x('LOG=$(mktemp /tmp/verify_inbox.XXXXXX.log); cat "$LOG"') == 'LOG=$(mktemp /tmp/verify_inbox.XXXXXX); cat "$LOG"'
+    assert lf.mktemp_tail_x("f=$(mktemp -t 'out.XXXX.txt')") == "f=$(mktemp -t 'out.XXXX')"
+    assert lf.mktemp_tail_x("d=$(mktemp -d) && f=$(mktemp /tmp/a.XXXXXX)") == "d=$(mktemp -d) && f=$(mktemp /tmp/a.XXXXXX)"
     root = pathlib.Path(tempfile.mkdtemp())
     (root / ".forge").mkdir()
     tasks = [

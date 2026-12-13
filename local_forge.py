@@ -35,7 +35,7 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import forge_quality as fq  # noqa: E402  (acceptance harness, acceptance runner, lessons)
 
-__version__ = "0.5.67"
+__version__ = "0.5.68"
 DEFAULT_API = os.environ.get("FORGE_API_URL", "http://127.0.0.1:1234/v1")
 
 # run exit codes, read by the supervisor in forge_auto.py
@@ -448,7 +448,16 @@ def localize_cmd(cmd: str, root: pathlib.Path) -> str:
             break
         out = new
     out = re.sub(r"^\s*(&&|;|\|\|)\s*", "", out)
-    return route_grep_file(loud_test_grep(keep_exit_code(drop_output_trims(out or (cmd or "")))), root)
+    return route_grep_file(loud_test_grep(keep_exit_code(mktemp_tail_x(drop_output_trims(out or (cmd or ""))))), root)
+
+
+MKTEMP_SUFFIX = re.compile(r"(\bmktemp\s+(?:-\w+\s+)*['\"]?[^\s'\"]*?X{3,}(?!X))([.-][\w.-]*)(['\"]?)(?=[\s)])")
+
+
+def mktemp_tail_x(cmd: str) -> str:
+    """BSD mktemp (macOS) fills the X's only at the end of the template. `mktemp /tmp/x.XXXXXX.log` makes the
+    literal file `x.XXXXXX.log` once, and every later run fails with 'File exists'. Drop the suffix."""
+    return MKTEMP_SUFFIX.sub(lambda m: m.group(1) + m.group(3), cmd or "")
 
 
 TEST_GREP_Q = re.compile(r"(\b(?:cargo (?:test|nextest)|go test|pytest|npm test|node --test)\b(?:>&|&>|[^|;&])*\|\s*grep\s+)-q(\w*)\s")
